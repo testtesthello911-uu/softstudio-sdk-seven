@@ -40,9 +40,13 @@
 
 #include "jbuf.h"
 #include "resipsip_audio.h"
+#include "resipsip_mos.h"
 #include "resipsip_watch.h"
 #ifdef RESIPSIP_WITH_RTCP_FB
 #include "resipsip_rtcp.h"
+#endif
+#ifdef RESIPSIP_WITH_DTMF
+#include "resipsip_dtmf.h"
 #endif
 
 namespace {
@@ -220,9 +224,10 @@ void rtpBuild(uint8_t* p, uint8_t pt, uint16_t seq, uint32_t ts,
 }
 
 // RTCP Receiver Report (RFC 3550 §6.4.2): header + SSRC + one report
-// block (SSRC_1, fraction lost + cumulative lost, extended highest
-// seq, jitter, LSR, DLSR). length field = 7 (32 bytes total).
-int rtcpBuildRR(uint8_t* p, uint32_t ssrc, uint32_t ssrc1,
+// block. Used ONLY when RESIPSIP_WITH_RTCP_FB is off (round-1
+// behaviour: fixed Opus 32k, RR-only — W2 §10). With feedback on,
+// the engine sends a Sender Report instead (see workerLoop).
+[[maybe_unused]] int rtcpBuildRR(uint8_t* p, uint32_t ssrc, uint32_t ssrc1,
                 uint8_t fractionLost, int32_t cumulativeLost,
                 uint32_t extHighestSeq, uint32_t jitter,
                 uint32_t lsr, uint32_t dlsr)
@@ -332,7 +337,91 @@ struct resip_rtp_engine : public flowmanager::MediaStreamHandler
     std::chrono::steady_clock::time_point lastNack{};
     uint64_t nackTx = 0, nackRx = 0, rtxTx = 0;
     uint64_t opusBr = 32000;  // current adaptive Opus bitrate (stats)
+    // Wave 2: profile ladder + SR/RTT + 1 s evaluation + MOS window.
+    uint32_t lastSrNtpMsw = 0, lastSrNtpLsw = 0;
+    bool haveLastSr = false;  // we have sent an SR (LSR base for RTT)
+    uint32_t peerSrNtpMsw = 0, peerSrNtpLsw = 0;
+    bool havePeerSr = false;  // peer SR seen (LSR/DLSR for our SR)
+    std::chrono::steady_clock::time_point peerSrAt{};
+    int lastRttMs = -1;       // guarded by statsMutex
+    uint64_t sentBytes = 0;   // RTP payload octets sent (SR octet count)
+    std::chrono::steady_clock::time_point lastEval{};
+    uint64_t evalRecv = 0, evalLost = 0;  // rolling 1 s window bases
 #endif
+    // MOS window (NOT RTCP_FB-gated: MOS is always on, W2 §5/§10).
+    // guarded by statsMutex.
+    double mosCached = -1;
+    std::chrono::steady_clock::time_point mosAt{};
+    uint64_t mosBaseRecv = 0, mosBaseLost = 0;  // 2 s MOS window bases
+#ifdef RESIPSIP_WITH_DTMF
+    // Wave 2 DTMF (RFC 2833): one tone sending at a time + one digit
+    // queued behind it; received digits queue up for poll_dtmf().
+    // The worker thread is the only sender/receiver of these fields
+    // except dtmfRxQ (mutex) and the send_dtmf() queue (also worker-
+    // read; a send while the worker is mid-tone only sets pending).
+    int dtmfPt = RESIP_DTMF_PT;
+    resip_dtmf_sender_t dtmfTx{};
+    char dtmfPending = 0;
+    int dtmfPendingDurationMs = RESIP_DTMF_DEFAULT_DURATION_MS;
+    uint32_t dtmfTsBase = 0;  // 8 kHz ts of the current tone's start
+    resip_dtmf_rx_t dtmfRx{};
+    std::deque<char> dtmfRxQ;
+    std::mutex dtmfMutex;
+#endif
+    uint64_t droppedPt = 0;   // RTP pkts with an unknown payload type
+    // Wave 2 profile (not RTCP_FB-gated: jb_init needs it even when
+    // feedback is off). Default HIGH: ladder 12-64k, JB target 40 ms.
+    int opusProfile = RESIP_RTP_PROFILE_HIGH;
+    int jbTargetMs = 40;      // profile JB target (LOW 60 .. BEST 30)
+
+    // E-model MOS, recomputed at most every 2 s (W2 §5.1: d = RTT/2
+    // + JB target; loss from the 2 s window; unknown RTT = 50 ms
+    // inside resip_mos_estimate). Returns the cached value when the
+    // window has not elapsed yet, -1 when never computed. Safe to
+    // call from any thread (locks statsMutex for its own fields).
+    double cachedMos()
+    {
+        jb_stats_t st{};
+        uint64_t recvNow, lostNow;
+        int rttNow;
+        double lossPct, mos;
+        auto now = clock::now();
+        {
+            std::lock_guard<std::mutex> lk(statsMutex);
+            if (mosCached >= 0 && now < mosAt + std::chrono::seconds(2))
+                return mosCached;
+            recvNow = recv;
+#ifdef RESIPSIP_WITH_RTCP_FB
+            rttNow = lastRttMs;
+#else
+            rttNow = -1;  // no RTT without RTCP feedback (MOS uses 50 ms)
+#endif
+        }
+        jb_stats(&jb, &st);
+        lostNow = st.lost;
+        if (mosAt == std::chrono::steady_clock::time_point{})
+        {
+            // First computation: window = everything since start.
+            mosBaseRecv = 0;
+            mosBaseLost = 0;
+        }
+        {
+            uint64_t dRecv = recvNow - mosBaseRecv;
+            uint64_t dLost = lostNow - mosBaseLost;
+            uint64_t denom = dRecv + dLost;
+            lossPct = denom > 0 ? 100.0 * (double)dLost / (double)denom : 0;
+            mos = resip_mos_estimate(lossPct, (double)st.target_ms,
+                                     (double)rttNow);
+        }
+        {
+            std::lock_guard<std::mutex> lk(statsMutex);
+            mosCached = mos;
+            mosAt = now;
+            mosBaseRecv = recvNow;
+            mosBaseLost = lostNow;
+        }
+        return mos;
+    }
 
     // MediaStreamHandler ------------------------------------------------
     void onMediaStreamReady(const reTurn::StunTuple& rtpTuple,
@@ -549,6 +638,7 @@ struct resip_rtp_engine : public flowmanager::MediaStreamHandler
         int16_t concealed[2048];
         auto nextTick = clock::now();
         auto nextRr = clock::now() + std::chrono::seconds(5);
+        auto nextMos = clock::now() + std::chrono::seconds(2);
         while (running)
         {
             // --- receive: drain whatever arrived (2 ms polls) ---------
@@ -564,7 +654,35 @@ struct resip_rtp_engine : public flowmanager::MediaStreamHandler
                 int marker = 0;
                 int hdr = rtpParse(rxBuf, (int)size, pt, rseq, rts, rssrc, marker);
                 if (hdr < 0) continue;              // not RTP (STUN etc.)
-                if ((int)pt != codec.payloadType) continue;
+#ifdef RESIPSIP_WITH_DTMF
+                if ((int)pt == dtmfPt)
+                {
+                    // Telephone-event on the audio stream's SSRC/seq
+                    // series: pass the seq over in the jitter buffer
+                    // (no JB_LOST for it) and fire the digit once,
+                    // on the end bit (resip_dtmf_rx_t dedupes the
+                    // end x3 redundancy). Audio is untouched.
+                    if (peerSsrc == 0) peerSsrc = rssrc;
+                    if (rssrc == peerSsrc && (int)size - hdr >= 4)
+                    {
+                        char digit = 0;
+                        jb_skip(&jb, rseq, rts);
+                        if (resip_dtmf_rx_feed(&dtmfRx, rxBuf + hdr,
+                                               (int)size - hdr, &digit))
+                        {
+                            std::lock_guard<std::mutex> lk(dtmfMutex);
+                            if (dtmfRxQ.size() < 64) dtmfRxQ.push_back(digit);
+                        }
+                    }
+                    continue;
+                }
+#endif
+                if ((int)pt != codec.payloadType)
+                {
+                    std::lock_guard<std::mutex> lk(statsMutex);
+                    ++droppedPt;
+                    continue;
+                }
                 if (peerSsrc == 0) peerSsrc = rssrc;
                 if (rssrc != peerSsrc)
                 {
@@ -659,6 +777,22 @@ struct resip_rtp_engine : public flowmanager::MediaStreamHandler
                         rtcpFlow->receive((char*)rxBuf, rsize, 1);
                     if (rec || rsize < 8) break;
                     if (!resip_rtcp_is_rtcp(rxBuf, (int)rsize)) continue;
+                    // Incoming Sender Report: remember the peer's NTP
+                    // timestamp so our next SR can carry the matching
+                    // LSR/DLSR in its report block (RFC 3550 §6.4.1).
+                    {
+                        uint32_t srSsrc = 0, srMsw = 0, srLsw = 0;
+                        if (resip_rtcp_parse_sr_sender(rxBuf, (int)rsize,
+                                                       &srSsrc, &srMsw,
+                                                       &srLsw) == 0 &&
+                            srSsrc == peerSsrc)
+                        {
+                            peerSrNtpMsw = srMsw;
+                            peerSrNtpLsw = srLsw;
+                            havePeerSr = true;
+                            peerSrAt = clock::now();
+                        }
+                    }
                     // Generic NACK addressed to us: retransmit the
                     // cached packets with their ORIGINAL seq/ts/SSRC
                     // (RFC 4585 plain retransmission, not RFC 4588 RTX).
@@ -689,20 +823,44 @@ struct resip_rtp_engine : public flowmanager::MediaStreamHandler
                         }
                         continue;
                     }
-                    // Receiver Report from the peer: adaptive Opus. The
-                    // RR is the evaluation (the peer sends one every
-                    // 5 s): loss drives the bitrate ladder, and the
-                    // loss percentage drives OPUS_SET_PACKET_LOSS_PERC.
-                    // RTT is unknown here (we send RR, not SR), so the
-                    // ladder uses loss only.
+                    // Receiver Report (or Sender Report with a report
+                    // block) from the peer: adaptive Opus. Loss drives
+                    // the bitrate ladder, the loss percentage drives
+                    // OPUS_SET_PACKET_LOSS_PERC, and the block's
+                    // LSR/DLSR against our last SR give the RTT
+                    // (RFC 3550 §6.4.1) — the RTT branch of the
+                    // ladder is live now that we send SR (W2 §2.2).
+                    // This RR evaluation shares the ladder state with
+                    // the 1 s timer below (one state, two sources).
                     uint8_t frac = 0;
+                    uint32_t rlsr = 0, rdlsr = 0;
                     if (resip_rtcp_parse_rr(rxBuf, (int)rsize, ssrc, &frac,
-                                            nullptr, nullptr,
-                                            nullptr) == 0)
+                                            nullptr, &rlsr, &rdlsr) == 0)
                     {
                         double lossPct = frac * 100.0 / 256.0;
-                        if (resip_opus_adapt(&opusAdapt, lossPct, -1, 1) &&
-                            opusEnc)
+                        double rttNow = -1;
+                        double jitNow = -1;
+                        if (haveLastSr && rlsr != 0)
+                        {
+                            uint32_t nowMsw = 0, nowLsw = 0;
+                            int rtt;
+                            resip_ntp_now(&nowMsw, &nowLsw);
+                            rtt = resip_rtcp_rtt_ms(nowMsw, nowLsw, rlsr,
+                                                   rdlsr);
+                            if (rtt >= 0)
+                            {
+                                rttNow = (double)rtt;
+                                std::lock_guard<std::mutex> lk(statsMutex);
+                                lastRttMs = rtt;
+                            }
+                        }
+                        {
+                            jb_stats_t jst{};
+                            jb_stats(&jb, &jst);
+                            jitNow = jst.target_ms;
+                        }
+                        if (resip_opus_adapt(&opusAdapt, lossPct, rttNow,
+                                             jitNow, 1) && opusEnc)
                         {
                             opus_encoder_ctl(
                                 opusEnc,
@@ -719,6 +877,76 @@ struct resip_rtp_engine : public flowmanager::MediaStreamHandler
                 }
             }
 #endif
+#ifdef RESIPSIP_WITH_RTCP_FB
+            // --- 1 s Opus evaluation (W2 §2.2): do not wait for the
+            // peer's RR (~5 s). Rolling loss window (last 1 s: JB
+            // lost + received packets), JB target as the jitter
+            // input, last measured RTT. Same adapt state as the RR
+            // path above — one ladder, two evaluation sources.
+            if (codec.payloadType == RESIP_RTP_PT_OPUS && opusEnc &&
+                clock::now() >= lastEval + std::chrono::seconds(1))
+            {
+                jb_stats_t jst{};
+                uint64_t recvNow;
+                int rttNow;
+                double lossPct;
+                jb_stats(&jb, &jst);
+                {
+                    std::lock_guard<std::mutex> lk(statsMutex);
+                    recvNow = recv;
+                    rttNow = lastRttMs;
+                }
+                if (lastEval == std::chrono::steady_clock::time_point{})
+                {
+                    evalRecv = 0;
+                    evalLost = 0;
+                }
+                uint64_t denom = 0;
+                {
+                    uint64_t dRecv = recvNow - evalRecv;
+                    uint64_t dLost = (uint64_t)jst.lost - evalLost;
+                    denom = dRecv + dLost;
+                    lossPct = denom > 0
+                                  ? 100.0 * (double)dLost / (double)denom
+                                  : 0;
+                }
+                evalRecv = recvNow;
+                evalLost = (uint64_t)jst.lost;
+                lastEval = clock::now();
+                // No traffic in this window (peer silent / not
+                // started yet): skip the evaluation entirely. An
+                // empty window is not "clean" (it would step the
+                // ladder up on silence) and the JB target alone is
+                // not congestion — without this guard the ladder
+                // ground to the floor on a one-way-muted call.
+                // (No `continue` here: the playout/send tick below
+                // must still run this iteration.)
+                if (denom > 0 &&
+                    resip_opus_adapt(&opusAdapt, lossPct, (double)rttNow,
+                                     jst.target_ms, 1))
+                {
+                    opus_encoder_ctl(
+                        opusEnc,
+                        OPUS_SET_BITRATE(
+                            resip_opus_adapt_bitrate(&opusAdapt)));
+                    opus_encoder_ctl(
+                        opusEnc,
+                        OPUS_SET_PACKET_LOSS_PERC(opusAdapt.loss_perc));
+                    std::lock_guard<std::mutex> lk(statsMutex);
+                    opusBr = (uint64_t)resip_opus_adapt_bitrate(&opusAdapt);
+                }
+            }
+#endif
+            // --- MOS refresh (W2 §5.1, 2 s cadence): recomputing here
+            // keeps the MOS window a true rolling 2 s (loss since the
+            // last refresh), not "everything since the first stats()
+            // call" — so a startup transient cannot drag the MOS down
+            // minutes later. cachedMos() is a no-op within its window.
+            if (clock::now() >= nextMos)
+            {
+                nextMos = clock::now() + std::chrono::seconds(2);
+                cachedMos();
+            }
             if (clock::now() < nextTick)
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -847,6 +1075,53 @@ struct resip_rtp_engine : public flowmanager::MediaStreamHandler
                         }
 #endif
                     }
+#ifdef RESIPSIP_WITH_DTMF
+                    // DTMF tick (RFC 2833): one telephone-event
+                    // packet per 20 ms tick while a tone is active —
+                    // start -> update -> end x3 — on the shared
+                    // SSRC/seq series, with its own 8 kHz timestamp
+                    // (tone start + duration). Audio below still
+                    // sends on this tick; DTMF never pauses it. When
+                    // the tone finishes, a queued digit starts.
+                    if (dtmfTx.active)
+                    {
+                        uint8_t ev4[4];
+                        int evDurMs = 0, evEnd = 0;
+                        if (!dtmfTx.ts_base_set)
+                        {
+                            dtmfTsBase = (uint32_t)(
+                                (uint64_t)ts * 8000 / codec.clockRate);
+                            dtmfTx.ts_base_set = 1;
+                        }
+                        if (resip_dtmf_sender_next(&dtmfTx, ev4, &evDurMs,
+                                                   &evEnd))
+                        {
+                            uint32_t evTs = dtmfTsBase +
+                                            (uint32_t)evDurMs * 8;
+                            memcpy(txBuf + 12, ev4, 4);
+                            rtpBuild(txBuf, (uint8_t)dtmfPt, seq, evTs,
+                                     ssrc, evEnd ? 0 : 0);
+                            rtpFlow->send((char*)txBuf, 16);
+                            ++seq;
+                        }
+                        if (!dtmfTx.active && dtmfPending != 0)
+                        {
+                            // dtmfMutex serialises this with
+                            // send_dtmf(): the app thread must not
+                            // park a digit in the same instant the
+                            // worker sees the tone end, or the digit
+                            // would be parked behind nothing.
+                            std::lock_guard<std::mutex> lk(dtmfMutex);
+                            if (!dtmfTx.active && dtmfPending != 0)
+                            {
+                                char pd = dtmfPending;
+                                int pdur = dtmfPendingDurationMs;
+                                dtmfPending = 0;
+                                resip_dtmf_sender_start(&dtmfTx, pd, pdur);
+                            }
+                        }
+                    }
+#endif
                     uint8_t payload[1500];
                     int plen = encodeFrame(proc, payload, sizeof(payload));
                     if (plen > 0)
@@ -868,6 +1143,9 @@ struct resip_rtp_engine : public flowmanager::MediaStreamHandler
 #endif
                         std::lock_guard<std::mutex> lk(statsMutex);
                         ++sent;
+#ifdef RESIPSIP_WITH_RTCP_FB
+                        sentBytes += (uint64_t)plen;
+#endif
                     }
                 }
             }
@@ -908,7 +1186,93 @@ struct resip_rtp_engine : public flowmanager::MediaStreamHandler
             }
 #endif
 
-            // --- RTCP Receiver Report every 5 s ----------------------
+#ifdef RESIPSIP_WITH_RTCP_FB
+            // --- RTCP Sender Report every 5 s (W2 §2.2) --------------
+            // We are a sender, so RFC 3550 says SR, not RR. The SR
+            // carries our NTP timestamp (the peer's RR LSR/DLSR then
+            // measures our RTT) plus one report block about the peer
+            // (fraction lost / jitter / LSR/DLSR from the peer's SR,
+            // so the peer can measure its RTT the same way). When no
+            // peer packets have arrived yet the SR has no report
+            // block (RC=0) — the sender info alone is still useful.
+            if (rtcpFlow && clock::now() >= nextRr)
+            {
+                nextRr = clock::now() + std::chrono::seconds(5);
+                jb_stats_t st{};
+                jb_stats(&jb, &st);
+                uint64_t expected = 0, lost = 0;
+                int fraction = 0;
+                uint32_t hiExt = 0;
+                uint64_t sentNow = 0, sentBytesNow = 0;
+                {
+                    std::lock_guard<std::mutex> lk(statsMutex);
+                    expected = recv - lastRrRecv;
+                    lost = st.lost - lastRrLost;
+                    lastRrRecv = recv;
+                    lastRrLost = st.lost;
+                    hiExt = peerHiSeqExt;
+                    sentNow = sent;
+                    sentBytesNow = sentBytes;
+                }
+                if (expected > 0)
+                {
+                    fraction = (int)((lost * 256) / expected);
+                    if (fraction > 255) fraction = 255;
+                    if (fraction < 0) fraction = 0;
+                }
+                uint8_t sr[64];
+                uint32_t ntpMsw = 0, ntpLsw = 0;
+                resip_ntp_now(&ntpMsw, &ntpLsw);
+                int srLen;
+                if (peerSsrc != 0)
+                {
+                    resip_rtcp_report_block_t rb{};
+                    uint32_t jitterClock =
+                        (uint32_t)(st.jitter_ms * codec.clockRate / 1000.0);
+                    rb.ssrc = peerSsrc;
+                    rb.fraction = (uint8_t)fraction;
+                    rb.cum_lost = (int32_t)st.lost;
+                    rb.ext_seq = hiExt;
+                    rb.jitter = jitterClock;
+                    if (havePeerSr)
+                    {
+                        rb.lsr = ((peerSrNtpMsw & 0xFFFF) << 16) |
+                                 (peerSrNtpLsw >> 16);
+                        auto dly = std::chrono::duration_cast<
+                            std::chrono::milliseconds>(clock::now() -
+                                                       peerSrAt)
+                                       .count();
+                        rb.dlsr = (uint32_t)((int64_t)dly * 65536 / 1000);
+                    }
+                    else
+                    {
+                        rb.lsr = 0;
+                        rb.dlsr = 0;
+                    }
+                    srLen = resip_rtcp_build_sr(sr, sizeof(sr), ssrc,
+                                                ntpMsw, ntpLsw, ts,
+                                                (uint32_t)sentNow,
+                                                (uint32_t)sentBytesNow, &rb);
+                }
+                else
+                {
+                    srLen = resip_rtcp_build_sr(sr, sizeof(sr), ssrc,
+                                                ntpMsw, ntpLsw, ts,
+                                                (uint32_t)sentNow,
+                                                (uint32_t)sentBytesNow,
+                                                nullptr);
+                }
+                if (srLen > 0)
+                {
+                    rtcpFlow->send((char*)sr, (unsigned int)srLen);
+                    lastSrNtpMsw = ntpMsw;
+                    lastSrNtpLsw = ntpLsw;
+                    haveLastSr = true;
+                }
+            }
+#else
+            // Round-1 behaviour when feedback is off (W2 §10): a plain
+            // Receiver Report every 5 s, no SR, no adaptation.
             if (rtcpFlow && clock::now() >= nextRr)
             {
                 nextRr = clock::now() + std::chrono::seconds(5);
@@ -939,6 +1303,7 @@ struct resip_rtp_engine : public flowmanager::MediaStreamHandler
                                         jitterClock, 0, 0);
                 rtcpFlow->send((char*)rr, (unsigned int)rrLen);
             }
+#endif
         }
     }
 };
@@ -1062,10 +1427,11 @@ int resip_rtp_engine_start(resip_rtp_engine_t* e, const char* remote_ip,
     e->havePeerSeq = false;
     e->peerHiSeqExt = 0;
 #ifdef RESIPSIP_WITH_RTCP_FB
-    // RTCP feedback state for this call: adaptive Opus starts at level 2
-    // (32000 bps, loss 10%) — the round-1 fixed values — and the RTX
-    // cache + gap window start empty.
-    resip_opus_adapt_init(&e->opusAdapt);
+    // RTCP feedback state for this call: adaptive Opus starts at the
+    // profile ladder's start level (closest to the old fixed 32000
+    // bps — HIGH level 2 = 40000), loss 10%, and the RTX cache +
+    // gap window start empty. SR/RTT/MOS windows reset too.
+    resip_opus_adapt_init_profile(&e->opusAdapt, e->opusProfile);
     resip_rtx_init(&e->rtx);
     e->nackBase = 0;
     e->nackWindow = 0;
@@ -1075,9 +1441,39 @@ int resip_rtp_engine_start(resip_rtp_engine_t* e, const char* remote_ip,
     e->nackTx = 0;
     e->nackRx = 0;
     e->rtxTx = 0;
-    e->opusBr = 32000;
+    e->opusBr = (uint64_t)resip_opus_adapt_bitrate(&e->opusAdapt);
+    e->haveLastSr = false;
+    e->havePeerSr = false;
+    e->lastRttMs = -1;
+    e->sentBytes = 0;
+    e->lastEval = std::chrono::steady_clock::time_point{};
+    e->evalRecv = 0;
+    e->evalLost = 0;
 #endif
-    jb_init(&e->jb, ci.clockRate, 40, 200);
+    // MOS window reset (always on, not RTCP_FB-gated).
+    e->mosCached = -1;
+    e->mosAt = std::chrono::steady_clock::time_point{};
+    e->mosBaseRecv = 0;
+    e->mosBaseLost = 0;
+#ifdef RESIPSIP_WITH_DTMF
+    resip_dtmf_sender_init(&e->dtmfTx);
+    resip_dtmf_rx_init(&e->dtmfRx);
+    e->dtmfPending = 0;
+    {
+        std::lock_guard<std::mutex> lk(e->dtmfMutex);
+        e->dtmfRxQ.clear();
+    }
+#endif
+    // JB target follows the profile (LOW 60 .. BEST 30 ms); JB max
+    // is 160 ms on a G.711 leg (SDK 6 pattern — BD mobile), 200 ms
+    // otherwise. jb_init's min is the target (target starts there).
+    {
+        int jbMax = (ci.payloadType == RESIP_RTP_PT_PCMU ||
+                     ci.payloadType == RESIP_RTP_PT_PCMA)
+                        ? 160
+                        : 200;
+        jb_init(&e->jb, ci.clockRate, e->jbTargetMs, jbMax);
+    }
     jb_set_frame_ms(&e->jb, 20);
 
     // Codecs + voice chain for this rate.
@@ -1088,10 +1484,18 @@ int resip_rtp_engine_start(resip_rtp_engine_t* e, const char* remote_ip,
         e->opusEnc = opus_encoder_create(ci.clockRate, 1,
                                          OPUS_APPLICATION_VOIP, &err);
         if (!e->opusEnc) return -4;
+#ifdef RESIPSIP_WITH_RTCP_FB
+        opus_encoder_ctl(e->opusEnc, OPUS_SET_BITRATE(
+                                         resip_opus_adapt_bitrate(
+                                             &e->opusAdapt)));
+        opus_encoder_ctl(e->opusEnc, OPUS_SET_PACKET_LOSS_PERC(
+                                         e->opusAdapt.loss_perc));
+#else
         opus_encoder_ctl(e->opusEnc, OPUS_SET_BITRATE(32000));
+        opus_encoder_ctl(e->opusEnc, OPUS_SET_PACKET_LOSS_PERC(10));
+#endif
         opus_encoder_ctl(e->opusEnc, OPUS_SET_COMPLEXITY(5));
         opus_encoder_ctl(e->opusEnc, OPUS_SET_INBAND_FEC(1));
-        opus_encoder_ctl(e->opusEnc, OPUS_SET_PACKET_LOSS_PERC(10));
         e->opusDec = opus_decoder_create(ci.clockRate, 1, &err);
         if (!e->opusDec)
         {
@@ -1182,6 +1586,10 @@ void resip_rtp_engine_stop(resip_rtp_engine_t* e)
     e->running = false;
     e->started = false;
     if (e->worker.joinable()) e->worker.join();
+#ifdef RESIPSIP_WITH_DTMF
+    resip_dtmf_sender_init(&e->dtmfTx);
+    e->dtmfPending = 0;
+#endif
     if (e->opusEnc)
     {
         opus_encoder_destroy(e->opusEnc);
@@ -1378,8 +1786,9 @@ void resip_rtp_engine_stats(resip_rtp_engine_t* e, char* buf, int cap)
     }
     jb_stats_t st{};
     jb_stats(&e->jb, &st);
-    uint64_t sent, recv, underruns, starved, mode;
+    uint64_t sent, recv, underruns, starved, mode, droppedPt;
     uint64_t nackTx = 0, nackRx = 0, rtxTx = 0, opusBr = 0;
+    int rttMs = -1;
     {
         std::lock_guard<std::mutex> lk(e->statsMutex);
         sent = e->sent;
@@ -1387,22 +1796,165 @@ void resip_rtp_engine_stats(resip_rtp_engine_t* e, char* buf, int cap)
         underruns = e->underruns;
         starved = e->starved;
         mode = e->srtpMode;
+        droppedPt = e->droppedPt;
 #ifdef RESIPSIP_WITH_RTCP_FB
         nackTx = e->nackTx;
         nackRx = e->nackRx;
         rtxTx = e->rtxTx;
         opusBr = e->opusBr;
+        rttMs = e->lastRttMs;
 #endif
     }
+    // MOS is computed here (2 s cadence, cached in between); it is
+    // -1.00 until the first computation. Not started -> -1.00.
+    double mos = e->started ? e->cachedMos() : -1;
     snprintf(buf, (size_t)cap,
-             "sent=%llu recv=%llu lost=%u jitter=%.1fms delay=%dms underruns=%llu starved=%llu depth=%dms srtp=%s nack_tx=%llu nack_rx=%llu rtx_tx=%llu opusbr=%llu",
+             "sent=%llu recv=%llu lost=%u jitter=%.1fms delay=%dms underruns=%llu starved=%llu depth=%dms srtp=%s nack_tx=%llu nack_rx=%llu rtx_tx=%llu opusbr=%llu rtt=%d mos=%.2f dropped_pt=%llu",
              (unsigned long long)sent, (unsigned long long)recv,
              st.lost, st.jitter_ms, st.target_ms,
              (unsigned long long)underruns,
              (unsigned long long)starved, st.depth_ms,
              mode == 2 ? "dtls" : (mode == 1 ? "sdes" : "plain"),
              (unsigned long long)nackTx, (unsigned long long)nackRx,
-             (unsigned long long)rtxTx, (unsigned long long)opusBr);
+             (unsigned long long)rtxTx, (unsigned long long)opusBr,
+             rttMs, mos, (unsigned long long)droppedPt);
+}
+
+int resip_rtp_engine_set_profile(resip_rtp_engine_t* e, int profile)
+{
+    if (!e) return -1;
+    if (profile < RESIP_RTP_PROFILE_LOW || profile > RESIP_RTP_PROFILE_BEST)
+        return -2;
+    e->opusProfile = profile;
+#ifdef RESIPSIP_WITH_RTCP_FB
+    e->jbTargetMs = resip_opus_profile_jb_target(profile);
+#else
+    static const int kTargets[4] = {60, 50, 40, 30};
+    e->jbTargetMs = kTargets[profile];
+#endif
+    if (e->started)
+    {
+        // Mid-call: restart the ladder at the new profile's start
+        // level and retarget the jitter buffer (jb_set_range clamps
+        // the live target into the new range; it then adapts).
+        int jbMax = (e->codec.payloadType == RESIP_RTP_PT_PCMU ||
+                     e->codec.payloadType == RESIP_RTP_PT_PCMA)
+                        ? 160
+                        : 200;
+        jb_set_range(&e->jb, e->jbTargetMs, jbMax);
+#ifdef RESIPSIP_WITH_RTCP_FB
+        resip_opus_adapt_init_profile(&e->opusAdapt, profile);
+        if (e->opusEnc)
+        {
+            opus_encoder_ctl(e->opusEnc, OPUS_SET_BITRATE(
+                                             resip_opus_adapt_bitrate(
+                                                 &e->opusAdapt)));
+            opus_encoder_ctl(e->opusEnc, OPUS_SET_PACKET_LOSS_PERC(
+                                             e->opusAdapt.loss_perc));
+        }
+        {
+            std::lock_guard<std::mutex> lk(e->statsMutex);
+            e->opusBr = (uint64_t)resip_opus_adapt_bitrate(&e->opusAdapt);
+        }
+#endif
+    }
+    return 0;
+}
+
+int resip_rtp_engine_rtt_ms(resip_rtp_engine_t* e)
+{
+    if (!e) return -1;
+#ifdef RESIPSIP_WITH_RTCP_FB
+    std::lock_guard<std::mutex> lk(e->statsMutex);
+    return e->lastRttMs;
+#else
+    return -1;
+#endif
+}
+
+double resip_rtp_engine_mos(resip_rtp_engine_t* e)
+{
+    if (!e || !e->started) return -1;
+    return e->cachedMos();
+}
+
+int resip_rtp_engine_quality(resip_rtp_engine_t* e, char* buf, int cap)
+{
+    jb_stats_t st{};
+    uint64_t recvNow;
+    int rttNow;
+    if (!e || !buf || cap <= 0) return -1;
+    jb_stats(&e->jb, &st);
+    {
+        std::lock_guard<std::mutex> lk(e->statsMutex);
+        recvNow = e->recv;
+#ifdef RESIPSIP_WITH_RTCP_FB
+        rttNow = e->lastRttMs;
+#else
+        rttNow = -1;
+#endif
+    }
+    return resip_mos_format((int64_t)st.lost,
+                            (int64_t)(recvNow + st.lost),
+                            (double)st.target_ms, (double)rttNow, buf, cap);
+}
+
+int resip_rtp_engine_send_dtmf(resip_rtp_engine_t* e, char digit,
+                               int duration_ms)
+{
+#ifdef RESIPSIP_WITH_DTMF
+    if (!e) return -1;
+    if (!resip_dtmf_is_digit(digit)) return -2;
+    if (!e->started) return -3;
+    if (duration_ms <= 0) duration_ms = RESIP_DTMF_DEFAULT_DURATION_MS;
+    // The worker thread owns dtmfTx; a send while a tone is active
+    // only parks one digit behind it (a second queued digit is
+    // "busy" — the app retries after the tone, ~250 ms). Guarded by
+    // dtmfMutex against the worker's pending-start (see above).
+    std::lock_guard<std::mutex> lk(e->dtmfMutex);
+    if (e->dtmfTx.active)
+    {
+        if (e->dtmfPending != 0) return -4;
+        e->dtmfPending = digit;
+        e->dtmfPendingDurationMs = duration_ms;
+        return 0;
+    }
+    return resip_dtmf_sender_start(&e->dtmfTx, digit, duration_ms);
+#else
+    (void)e;
+    (void)digit;
+    (void)duration_ms;
+    return -2;  // DTMF not compiled in (dtmf=off)
+#endif
+}
+
+char resip_rtp_engine_poll_dtmf(resip_rtp_engine_t* e)
+{
+#ifdef RESIPSIP_WITH_DTMF
+    if (!e) return 0;
+    std::lock_guard<std::mutex> lk(e->dtmfMutex);
+    if (e->dtmfRxQ.empty()) return 0;
+    char d = e->dtmfRxQ.front();
+    e->dtmfRxQ.pop_front();
+    return d;
+#else
+    (void)e;
+    return 0;
+#endif
+}
+
+int resip_rtp_engine_set_dtmf_pt(resip_rtp_engine_t* e, int pt)
+{
+#ifdef RESIPSIP_WITH_DTMF
+    if (!e) return -1;
+    if (pt < 96 || pt > 127) return -2;
+    e->dtmfPt = pt;
+    return 0;
+#else
+    (void)e;
+    (void)pt;
+    return -2;  // DTMF not compiled in (dtmf=off)
+#endif
 }
 
 }  // extern "C"

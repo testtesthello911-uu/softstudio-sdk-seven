@@ -56,24 +56,92 @@ int resip_rtcp_parse_rr(const uint8_t* b, int len, uint32_t my_ssrc,
                         uint8_t* fraction_lost, uint32_t* jitter,
                         uint32_t* lsr, uint32_t* dlsr);
 
+/* --- RTCP Sender Report (RFC 3550 §6.4.1) + RTT --------------------- */
+/* NTP wall clock now (NTP epoch = Unix epoch + 2208988800 s).
+ * Writes the 64-bit NTP timestamp as msw (seconds) / lsw (fraction). */
+void resip_ntp_now(uint32_t* msw, uint32_t* lsw);
+
+/* One RTCP report block (the 24 bytes after the sender SSRC in an
+ * RR, or after the 20-byte sender info in an SR). */
+typedef struct {
+    uint32_t ssrc;
+    uint8_t fraction;
+    int32_t cum_lost;
+    uint32_t ext_seq;
+    uint32_t jitter;
+    uint32_t lsr;
+    uint32_t dlsr;
+} resip_rtcp_report_block_t;
+
+/* Build a Sender Report: header + sender SSRC + sender info (NTP
+ * timestamp, RTP timestamp, sender packet/octet counts) + optionally
+ * one report block (rb != NULL, RC=1). Returns the packet length
+ * (28 without, 52 with a report block) or -1 when the buffer is too
+ * small. The engine sends SR (not RR) every 5 s — we are a sender,
+ * and only SR carries the NTP timestamp the peer needs to fill its
+ * RR's LSR/DLSR, which is what makes our RTT measurable. */
+int resip_rtcp_build_sr(uint8_t* buf, int cap, uint32_t ssrc,
+                        uint32_t ntp_msw, uint32_t ntp_lsw, uint32_t rtp_ts,
+                        uint32_t pkt_count, uint32_t octet_count,
+                        const resip_rtcp_report_block_t* rb);
+
+/* Parse an SR compound packet and read the sender-info NTP timestamp
+ * of the first SR sub-packet (plus its sender SSRC). Returns 0 on
+ * success, -1 when there is no SR. Any out pointer may be NULL.
+ * The engine stores the peer's SR NTP so its own SR/RR report block
+ * can carry the matching LSR/DLSR. */
+int resip_rtcp_parse_sr_sender(const uint8_t* b, int len,
+                               uint32_t* ssrc_sender, uint32_t* ntp_msw,
+                               uint32_t* ntp_lsw);
+
+/* RTT from an incoming RR/SR report block (RFC 3550 §6.4.1):
+ * RTT = (now - LSR) - DLSR, all in NTP 1/65536 s units. now is our
+ * current NTP time (resip_ntp_now); lsr/dlsr come from parse_rr.
+ * Returns the RTT in ms, or -1 when it cannot be computed (LSR 0 =
+ * the peer never saw our SR, negative / absurd delay). */
+int resip_rtcp_rtt_ms(uint32_t now_msw, uint32_t now_lsw, uint32_t lsr,
+                      uint32_t dlsr);
+
 /* --- Adaptive Opus bitrate (oSIP oc_adapt pattern) ------------------ */
-/* Levels: 0=16000, 1=24000, 2=32000, 3=48000 bps. Start level 2. */
+/* Legacy levels: 0=16000, 1=24000, 2=32000, 3=48000 bps. Start level 2. */
 #define RESIP_OPUS_LEVELS 4
 extern const int resip_opus_bitrates[RESIP_OPUS_LEVELS];
+
+/* Wave 2 profiles (W2 §2.1, SDK 6 ladder): the top tier and the
+ * jitter-buffer target depend on the profile. */
+#define RESIP_OPUS_PROFILE_LOW 0
+#define RESIP_OPUS_PROFILE_MEDIUM 1
+#define RESIP_OPUS_PROFILE_HIGH 2
+#define RESIP_OPUS_PROFILE_BEST 3
+#define RESIP_OPUS_PROFILES 4
+extern const int resip_opus_profile_bitrates[RESIP_OPUS_PROFILES][RESIP_OPUS_LEVELS];
+extern const int resip_opus_profile_jb_target_ms[RESIP_OPUS_PROFILES];
+/* JB target (ms) for a profile; -1 for an invalid profile. */
+int resip_opus_profile_jb_target(int profile);
 
 typedef struct {
     int level;       /* 0..3 */
     int good;        /* consecutive clean evaluations */
     int loss_perc;   /* OPUS_SET_PACKET_LOSS_PERC value, 2..30 */
+    int profile;     /* -1 = legacy ladder, 0..3 = profile ladder */
 } resip_opus_adapt_t;
 
 void resip_opus_adapt_init(resip_opus_adapt_t* s);
-/* loss_pct: 0..100 (<0 = unknown, keep loss_perc); rtt_ms: <0 = unknown.
- * fresh: 1 = a new 1 s evaluation (the caller evaluates once per second).
- * Returns 1 when the bitrate or loss_perc changed (caller applies via
- * opus_encoder_ctl), 0 when nothing changed. */
+/* Profile init: ladder = the profile's table, start level = the
+ * ladder step closest to 32000 bps (the old fixed rate), loss 10%.
+ * An invalid profile falls back to resip_opus_adapt_init(). */
+void resip_opus_adapt_init_profile(resip_opus_adapt_t* s, int profile);
+/* loss_pct: 0..100 (<0 = unknown, keep loss_perc, no level change);
+ * rtt_ms: <0 = unknown; jitter_ms: jitter-buffer target/depth in ms
+ * (<0 = unknown). fresh: 1 = a new 1 s evaluation (the caller
+ * evaluates once per second; an RR arrival is also one evaluation
+ * on the same state). Drop fast on a bad line (-2 at loss >= 10% or
+ * RTT > 800 ms; -1 at loss >= 3%, RTT > 500 ms, or jitter > 30 ms),
+ * rise only after 2 consecutive clean evaluations (loss < 1% and
+ * jitter <= 30 ms). Returns 1 when the bitrate or loss_perc changed
+ * (caller applies via opus_encoder_ctl), 0 when nothing changed. */
 int resip_opus_adapt(resip_opus_adapt_t* s, double loss_pct, double rtt_ms,
-                     int fresh);
+                     double jitter_ms, int fresh);
 int resip_opus_adapt_bitrate(const resip_opus_adapt_t* s);
 
 /* --- RTX retransmit cache (RFC 4585 retransmission buffer) ---------- */

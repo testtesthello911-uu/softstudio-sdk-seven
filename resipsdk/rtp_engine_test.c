@@ -832,6 +832,125 @@ int main(void)
     printf("info rtcp: feedback test skipped (RESIPSIP_WITH_RTCP_FB off)\n");
 #endif
 
+    // --- 6. DTMF end-to-end (Wave 2, T6) ---------------------------
+    // A sends "123#*" as RFC 2833 telephone-events; B must poll each
+    // digit exactly once, and audio must keep flowing (corr >= 0.85
+    // in the exchange after the digits). CI-only: needs reflow UDP.
+#ifdef RESIPSIP_WITH_DTMF
+    {
+        resip_rtp_engine_t* ea = resip_rtp_engine_new(fmA, 0, NULL, 0);
+        resip_rtp_engine_t* eb = resip_rtp_engine_new(fmB, 0, NULL, 0);
+        check("dtmf: engines created", ea && eb);
+        check("dtmf: both MediaStreams ready", ea && eb && waitReady(ea) && waitReady(eb));
+        int portA = ea ? resip_rtp_engine_local_port(ea) : 0;
+        int portB = eb ? resip_rtp_engine_local_port(eb) : 0;
+        int r = 0;
+        if (ea && eb && portA > 0 && portB > 0)
+        {
+            r |= resip_rtp_engine_start(ea, "127.0.0.1", portB, RESIP_RTP_PT_OPUS, NULL);
+            r |= resip_rtp_engine_start(eb, "127.0.0.1", portA, RESIP_RTP_PT_OPUS, NULL);
+        }
+        check("dtmf: engines started", r == 0);
+        check("dtmf: invalid digit rejected",
+              ea && resip_rtp_engine_send_dtmf(ea, 'x', 250) == -2);
+        check("dtmf: poll empty is 0",
+              eb && resip_rtp_engine_poll_dtmf(eb) == 0);
+        if (r == 0)
+        {
+            warmupExchange(ea, eb, 48000, 1);
+            const char* digits = "123#*";
+            int got = 0, dups = 0;
+            for (int i = 0; digits[i]; i++)
+            {
+                check("dtmf: send ok",
+                      resip_rtp_engine_send_dtmf(ea, digits[i], 250) == 0);
+                char d = 0;
+                for (int w = 0; w < 40 && d == 0; w++)
+                {
+                    sleepMs(50);
+                    d = resip_rtp_engine_poll_dtmf(eb);
+                }
+                if (d == digits[i]) got++;
+                /* Duplicate check: no second fire within 300 ms
+                 * (the end packet went out x3). */
+                sleepMs(300);
+                if (resip_rtp_engine_poll_dtmf(eb) != 0) dups++;
+            }
+            printf("info dtmf: got %d/5 dups %d\n", got, dups);
+            check("dtmf: 5/5 digits received", got == 5);
+            check("dtmf: each digit fired once", dups == 0);
+            check("dtmf: audio still flows after DTMF",
+                  runExchange(ea, eb, 48000, 2, "dtmf-audio"));
+        }
+        if (ea) { resip_rtp_engine_stop(ea); resip_rtp_engine_destroy(ea); }
+        if (eb) { resip_rtp_engine_stop(eb); resip_rtp_engine_destroy(eb); }
+    }
+#else
+    printf("info dtmf: test skipped (RESIPSIP_WITH_DTMF off)\n");
+#endif
+
+    // --- 7. SR / RTT / MOS (Wave 2, T7/T8) ---------------------------
+    // Two engines exchange SRs for ~12 s (SR every 5 s: A SR#1 at 5 s
+    // -> B SR#2 at 10 s carries its LSR -> A measures RTT at ~10 s),
+    // then RTT must be measured (0 < rtt < 1000 ms, in stats too) and
+    // the clean-call MOS must clear 4.30. CI-only: needs reflow UDP.
+#ifdef RESIPSIP_WITH_RTCP_FB
+    {
+        resip_rtp_engine_t* ea = resip_rtp_engine_new(fmA, 0, NULL, 0);
+        resip_rtp_engine_t* eb = resip_rtp_engine_new(fmB, 0, NULL, 0);
+        check("sr: engines created", ea && eb);
+        check("sr: invalid profile rejected",
+              ea && resip_rtp_engine_set_profile(ea, 9) != 0);
+        check("sr: set BEST profile",
+              ea && resip_rtp_engine_set_profile(ea, RESIP_RTP_PROFILE_BEST) == 0);
+        check("sr: both MediaStreams ready", ea && eb && waitReady(ea) && waitReady(eb));
+        int portA = ea ? resip_rtp_engine_local_port(ea) : 0;
+        int portB = eb ? resip_rtp_engine_local_port(eb) : 0;
+        int r = 0;
+        if (ea && eb && portA > 0 && portB > 0)
+        {
+            r |= resip_rtp_engine_start(ea, "127.0.0.1", portB, RESIP_RTP_PT_OPUS, NULL);
+            r |= resip_rtp_engine_start(eb, "127.0.0.1", portA, RESIP_RTP_PT_OPUS, NULL);
+        }
+        check("sr: engines started", r == 0);
+        if (r == 0)
+        {
+            char sa[512];
+            resip_rtp_engine_stats(ea, sa, sizeof(sa));
+            check("sr: BEST starts at 40000 bps", parseStat(sa, "opusbr=") == 40000);
+            warmupExchange(ea, eb, 48000, 12);
+            int rttA = resip_rtp_engine_rtt_ms(ea);
+            int rttB = resip_rtp_engine_rtt_ms(eb);
+            double mosA = resip_rtp_engine_mos(ea);
+            char qa[128];
+            resip_rtp_engine_quality(ea, qa, sizeof(qa));
+            resip_rtp_engine_stats(ea, sa, sizeof(sa));
+            printf("info sr A: %s\ninfo sr quality A: %s\n", sa, qa);
+            printf("info sr: rttA=%d rttB=%d mosA=%.2f\n", rttA, rttB, mosA);
+            check("sr: RTT A measured (0..1000 ms)", rttA > 0 && rttA < 1000);
+            check("sr: RTT B measured (0..1000 ms)", rttB > 0 && rttB < 1000);
+            check("sr: stats carry rtt=", strstr(sa, "rtt=") != NULL &&
+                  parseStat(sa, "rtt=") > 0);
+            check("sr: MOS clean >= 4.30", mosA >= 4.30);
+            check("sr: stats carry mos=", strstr(sa, "mos=") != NULL &&
+                  parseDouble(sa, "mos=") >= 4.30);
+            check("sr: quality string has mos=", strstr(qa, "mos=") != NULL);
+            /* Profile change mid-call retargets the jitter buffer. */
+            check("sr: set LOW profile mid-call",
+                  resip_rtp_engine_set_profile(eb, RESIP_RTP_PROFILE_LOW) == 0);
+            sleepMs(200);
+            char sb[512];
+            resip_rtp_engine_stats(eb, sb, sizeof(sb));
+            printf("info sr B after LOW: %s\n", sb);
+            check("sr: LOW retargets JB to 60 ms", parseStat(sb, "delay=") == 60);
+        }
+        if (ea) { resip_rtp_engine_stop(ea); resip_rtp_engine_destroy(ea); }
+        if (eb) { resip_rtp_engine_stop(eb); resip_rtp_engine_destroy(eb); }
+    }
+#else
+    printf("info sr: test skipped (RESIPSIP_WITH_RTCP_FB off)\n");
+#endif
+
     delete fmA;
     delete fmB;
     // Compact summary FIRST: the step-output JSON truncates the head,

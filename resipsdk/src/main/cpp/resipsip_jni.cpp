@@ -72,6 +72,9 @@
 #ifdef RESIPSIP_WITH_RTP_ENGINE
 #include "resipsip_rtp.h"
 #endif
+#ifdef RESIPSIP_WITH_DTMF
+#include "resipsip_dtmf.h"
+#endif
 
 #define LOG_TAG "ResipSip"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -114,6 +117,19 @@ static bool buildOpusSdpText(std::string& out, int port, const std::string& ip)
             resip::Data("audio"), (unsigned int)(port > 0 ? port : 10000), 1, resip::Data("RTP/AVP"));
         medium.addCodec(resip::SdpContents::Session::Codec(
             resip::Data("opus"), 111, 48000));
+#ifdef RESIPSIP_WITH_DTMF
+        // RFC 2833 telephone-events on every audio offer (W2 §4):
+        // a=rtpmap:101 telephone-event/8000 + a=fmtp:101 0-15. The
+        // static TelephoneEvent codec carries no fmtp parameters,
+        // so copy it and set parameters "0-15" (the encoder prints
+        // a=fmtp: when parameters() is non-empty).
+        {
+            resip::SdpContents::Session::Codec te =
+                resip::SdpContents::Session::Codec::TelephoneEvent;
+            te.parameters() = resip::Data("0-15");
+            medium.addCodec(te);
+        }
+#endif
         if (!ip.empty())
         {
             medium.setConnection(resip::SdpContents::Session::Connection(
@@ -191,6 +207,10 @@ Java_com_softstudio_resipsip_ResipSip_nativeVersion(JNIEnv* env, jclass)
 #ifdef RESIPSIP_WITH_G729
     v += " + G.729";
 #endif
+#ifdef RESIPSIP_WITH_DTMF
+    v += " + DTMF";
+#endif
+    v += " + MOS";
     return stdToJstring(env, v);
 }
 
@@ -292,6 +312,14 @@ Java_com_softstudio_resipsip_ResipSip_buildInvite(JNIEnv* env, jclass, jstring f
             resip::Data("audio"), 10000, 1, resip::Data("RTP/AVP"));
         medium.addCodec(resip::SdpContents::Session::Codec(
             resip::Data("opus"), 111, 48000));
+#ifdef RESIPSIP_WITH_DTMF
+        {
+            resip::SdpContents::Session::Codec te =
+                resip::SdpContents::Session::Codec::TelephoneEvent;
+            te.parameters() = resip::Data("0-15");
+            medium.addCodec(te);
+        }
+#endif
         sdp.session().addMedium(medium);
         msg->setContents(std::unique_ptr<resip::Contents>(new resip::SdpContents(sdp)));
 
@@ -1099,6 +1127,59 @@ Java_com_softstudio_resipsip_ResipSip_rtpEngineStats(JNIEnv* env, jclass, jlong 
     resip_rtp_engine_stats(reinterpret_cast<resip_rtp_engine_t*>(handle), buf, sizeof(buf));
     return stdToJstring(env, std::string(buf));
 }
+
+// --- Wave 2: adaptive Opus v2 + DTMF + MOS (W2 §9) ---
+// Signatures match W2 §9 exactly — the Java API declares these same
+// signatures, so do not rename or reorder parameters here.
+JNIEXPORT void JNICALL
+Java_com_softstudio_resipsip_ResipSip_rtpEngineSetProfile(JNIEnv*, jclass, jlong handle, jint profile)
+{
+    resip_rtp_engine_set_profile(reinterpret_cast<resip_rtp_engine_t*>(handle), (int)profile);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_softstudio_resipsip_ResipSip_rtpEngineRttMs(JNIEnv*, jclass, jlong handle)
+{
+    return resip_rtp_engine_rtt_ms(reinterpret_cast<resip_rtp_engine_t*>(handle));
+}
+
+JNIEXPORT jdouble JNICALL
+Java_com_softstudio_resipsip_ResipSip_rtpEngineMos(JNIEnv*, jclass, jlong handle)
+{
+    return resip_rtp_engine_mos(reinterpret_cast<resip_rtp_engine_t*>(handle));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_softstudio_resipsip_ResipSip_rtpEngineQuality(JNIEnv* env, jclass, jlong handle)
+{
+    char buf[128];
+    if (resip_rtp_engine_quality(reinterpret_cast<resip_rtp_engine_t*>(handle), buf, sizeof(buf)) != 0)
+    {
+        return nullptr;
+    }
+    return stdToJstring(env, std::string(buf));
+}
+
+#ifdef RESIPSIP_WITH_DTMF
+JNIEXPORT jint JNICALL
+Java_com_softstudio_resipsip_ResipSip_rtpEngineSendDtmf(JNIEnv*, jclass, jlong handle, jchar digit, jint durationMs)
+{
+    return resip_rtp_engine_send_dtmf(reinterpret_cast<resip_rtp_engine_t*>(handle),
+                                      (char)digit, (int)durationMs);
+}
+
+JNIEXPORT jchar JNICALL
+Java_com_softstudio_resipsip_ResipSip_rtpEnginePollDtmf(JNIEnv*, jclass, jlong handle)
+{
+    return (jchar)resip_rtp_engine_poll_dtmf(reinterpret_cast<resip_rtp_engine_t*>(handle));
+}
+
+JNIEXPORT void JNICALL
+Java_com_softstudio_resipsip_ResipSip_rtpEngineSetDtmfPt(JNIEnv*, jclass, jlong handle, jint pt)
+{
+    resip_rtp_engine_set_dtmf_pt(reinterpret_cast<resip_rtp_engine_t*>(handle), (int)pt);
+}
+#endif  // RESIPSIP_WITH_DTMF
 #endif  // RESIPSIP_WITH_RTP_ENGINE
 
 }  // extern "C"

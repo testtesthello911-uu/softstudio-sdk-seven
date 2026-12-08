@@ -45,6 +45,8 @@ public final class Features {
             PRESENCE = BuildConfig.FEATURE_PRESENCE,
             TRANSCODE = BuildConfig.FEATURE_TRANSCODE,
             RTP_ENGINE = BuildConfig.FEATURE_RTP_ENGINE,
+            DTMF = BuildConfig.FEATURE_DTMF,
+            MOS = true,  // E-model MOS (resipsip_mos.c) is always on
             ALWAYS_ON = true, AUDIO_ROUTER = true;
     public static final String ABIS = "arm64-v8a,armeabi-v7a";
     public static String summary() {
@@ -53,6 +55,7 @@ public final class Features {
                 + " callFeatures=" + CALL_FEATURES + " diagnostics=" + DIAGNOSTICS + " g711=" + G711 + " g722=" + G722 + " g729=" + G729 + " amr=" + AMR + " ilbc=" + ILBC
                 + " hangupWatch=" + HANGUP_WATCH + " rnnoise=" + RNNOISE + " additiveVoice=" + ADDITIVE_VOICE + " rtpTimeout=" + RTP_TIMEOUT
                 + " vad=" + VAD + " rtcpFb=" + RTCP_FB + " presence=" + PRESENCE + " transcode=" + TRANSCODE + " rtpEngine=" + RTP_ENGINE
+                + " dtmf=" + DTMF + " mos=" + MOS
                 + " alwaysOn=" + ALWAYS_ON + " audioRouter=" + AUDIO_ROUTER
                 + " abis=" + ABIS;
     }

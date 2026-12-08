@@ -50,6 +50,11 @@ android {
     //   rtp_timeout:    RTP-timeout gating for the hangup watcher
     //                   (-PresipsipRtpTimeout=on/off, default on; requires
     //                   hangup_watcher on)
+    //   dtmf:           DTMF RFC 2833 telephone-events (PT 101) + SDP
+    //                   telephone-event (-PresipsipDtmf=on/off, default
+    //                   on; requires rtp_engine on)
+    //   mos:            E-model MOS (resipsip_mos.c) is ALWAYS on — pure
+    //                   code, no option (SDK 6 pattern).
     // video and conference are NOT available in this AAR (no video engine,
     // no mixer) and have no options here.
     def audio = (project.findProperty('resipsipAudio') ?: 'on').toString()
@@ -70,6 +75,7 @@ android {
     def presence = (project.findProperty('resipsipPresence') ?: 'on').toString()
     def transcode = (project.findProperty('resipsipTranscode') ?: 'on').toString()
     def rtpTimeout = (project.findProperty('resipsipRtpTimeout') ?: 'on').toString()
+    def dtmf = (project.findProperty('resipsipDtmf') ?: 'on').toString()
 
     defaultConfig {
         minSdk 24
@@ -95,6 +101,7 @@ android {
         buildConfigField 'boolean', 'FEATURE_PRESENCE', "${presence == 'on'}"
         buildConfigField 'boolean', 'FEATURE_TRANSCODE', "${transcode == 'on'}"
         buildConfigField 'boolean', 'FEATURE_RTP_TIMEOUT', "${rtpTimeout == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_DTMF', "${dtmf == 'on'}"
         externalNativeBuild {
             cmake {
                 // Build ONLY the JNI shared library (and the static libs it
@@ -124,7 +131,8 @@ android {
                     "-DRESIPSIP_WITH_RTCP_FB=${rtcpFb == 'on' ? 'ON' : 'OFF'}",
                     "-DRESIPSIP_WITH_PRESENCE=${presence == 'on' ? 'ON' : 'OFF'}",
                     "-DRESIPSIP_WITH_TRANSCODE=${transcode == 'on' ? 'ON' : 'OFF'}",
-                    "-DRESIPSIP_WITH_RTP_TIMEOUT=${rtpTimeout == 'on' ? 'ON' : 'OFF'}"
+                    "-DRESIPSIP_WITH_RTP_TIMEOUT=${rtpTimeout == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_DTMF=${dtmf == 'on' ? 'ON' : 'OFF'}"
             }
         }
         consumerProguardFiles 'consumer-rules.pro'

@@ -312,6 +312,9 @@ public class ResipSip {
     /** Events the SDK delivers: "PRESENCE <target> <state>", "PAGER_MESSAGE <from>: <text>", "PAGER_SENT_OK", "PAGER_SENT_FAIL", "REGISTER_OK", "REGISTER_FAIL <code>", "REGISTER_REMOVED", "CALL_INCOMING <call-id> <from>", "CALL_OFFER <call-id>", "CALL_RINGING <call-id> <code>", "CALL_CONNECTED <call-id>", "CALL_FAILED <call-id> <code>", "CALL_REFRESH <call-id>", "BYE <reason>", "CALL_PEER_GONE", "CALL_CLOSED". */
     public interface Listener {
         void onEvent(String event);
+
+        /** A DTMF digit arrived as an RFC 2833 telephone-event (Wave 2). Default no-op so existing listeners keep working. */
+        default void onDtmf(char digit) {}
     }
 
     private static final java.util.concurrent.CopyOnWriteArrayList<Listener> LISTENERS =
@@ -338,6 +341,17 @@ public class ResipSip {
      * Safe to call twice (the second call is a no-op).
      */
     public static synchronized void startEventPump(final long dumHandle, final long watchHandle) {
+        startEventPump(dumHandle, watchHandle, 0);
+    }
+
+    /**
+     * Event pump with DTMF fan-out (Wave 2): as startEventPump() plus
+     * polling rtpEnginePollDtmf(rtpEngineHandle) every 50 ms and
+     * delivering each digit via Listener.onDtmf(). rtpEngineHandle 0
+     * = no DTMF polling. Safe to call twice (the second call is a
+     * no-op — to change the engine handle, stopEventPump() first).
+     */
+    public static synchronized void startEventPump(final long dumHandle, final long watchHandle, final long rtpEngineHandle) {
         if (pumpRunning) return;
         pumpRunning = true;
         pumpThread = new Thread(new Runnable() {
@@ -354,6 +368,12 @@ public class ResipSip {
                             String e;
                             while ((e = hangupWatchPoll(watchHandle)) != null) {
                                 for (Listener l : LISTENERS) l.onEvent(e);
+                            }
+                        }
+                        if (rtpEngineHandle != 0) {
+                            char d;
+                            while ((d = rtpEnginePollDtmf(rtpEngineHandle)) != 0) {
+                                for (Listener l : LISTENERS) l.onDtmf(d);
                             }
                         }
                     } catch (UnsatisfiedLinkError ignored) {
@@ -425,7 +445,38 @@ public class ResipSip {
     /** Pull up to maxSamples decoded PCM (at rtpEngineSampleRate()); null when nothing is ready yet. */
     public static native short[] rtpEnginePollPlayout(long handle, int maxSamples);
 
-    /** One-line stats: "sent=.. recv=.. lost=.. jitter=..ms delay=..ms underruns=.. srtp=plain|sdes|dtls". */
+    /** One-line stats: "sent=.. recv=.. lost=.. jitter=..ms delay=..ms underruns=.. srtp=plain|sdes|dtls ... rtt=.. mos=.. dropped_pt=..". */
     public static native String rtpEngineStats(long handle);
+
+    // ---- Wave 2: adaptive Opus v2 + DTMF + MOS (W2 §9) ----
+    // Signatures match W2 §9 exactly — the JNI natives declare these
+    // same signatures, so do not rename or reorder parameters here.
+
+    /** Adaptive-Opus profiles (W2 §2.1): LOW 12-32k/JB 60 ms, MEDIUM 12-40k/50 ms, HIGH 12-64k/40 ms, BEST 20-96k/30 ms. */
+    public static final int PROFILE_LOW = 0;
+    public static final int PROFILE_MEDIUM = 1;
+    public static final int PROFILE_HIGH = 2;
+    public static final int PROFILE_BEST = 3;
+
+    /** Set the Opus profile (PROFILE_*): ladder + JB target change together. Change it in silence mid-call. */
+    public static native void rtpEngineSetProfile(long handle, int profile);
+
+    /** Last measured RTT in ms (RFC 3550 §6.4.1, from the peer RR's LSR/DLSR); -1 = unknown yet. */
+    public static native int rtpEngineRttMs(long handle);
+
+    /** Last E-model MOS (1.0..4.5, recomputed at most every 2 s); -1 = not computed yet. See ResipMos for the formula. */
+    public static native double rtpEngineMos(long handle);
+
+    /** RTCP quality string: "loss=<n>;jitter=<ms>;rtt=<ms>;mos=<x.xx>". */
+    public static native String rtpEngineQuality(long handle);
+
+    /** Send one DTMF digit as RFC 2833 telephone-events (PT 101, default 250 ms). Returns 0 on success, -2 invalid digit, -3 engine not started, -4 another digit queued. */
+    public static native int rtpEngineSendDtmf(long handle, char digit, int durationMs);
+
+    /** Poll a received DTMF digit (fires once per tone, on the end bit); 0 when none has arrived. */
+    public static native char rtpEnginePollDtmf(long handle);
+
+    /** Telephone-event payload type (default 101, negotiable 96..127). */
+    public static native void rtpEngineSetDtmfPt(long handle, int pt);
 
 }

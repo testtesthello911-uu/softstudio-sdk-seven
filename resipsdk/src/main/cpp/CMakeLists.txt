@@ -44,6 +44,12 @@
 #   RESIPSIP_WITH_RTP_TIMEOUT (default ON)      — RTP-timeout gating for
 #                                                 the hangup watcher
 #                                                 (requires the watcher)
+#   RESIPSIP_WITH_DTMF (default ON)               — DTMF RFC 2833
+#                                                 telephone-events (PT 101)
+#                                                 + SDP telephone-event
+#                                                 (requires the RTP engine)
+#   MOS (E-model, resipsip_mos.c) is ALWAYS ON — pure code, no option
+#   (SDK 6 pattern).
 # OFF must still build cleanly. Video is NOT available in this AAR
 # (no video engine; reSIProcate's media path is GStreamer, not built)
 # and conference is NOT available (no mixer) — there are no options
@@ -71,6 +77,7 @@ option(RESIPSIP_WITH_RTCP_FB "RTCP feedback: NACK + RTX retransmit + adaptive Op
 option(RESIPSIP_WITH_PRESENCE "Presence / BLF / MWI (outgoing SUBSCRIBE, DUM ClientSubscription)" ON)
 option(RESIPSIP_WITH_TRANSCODE "G.711 <-> Opus transcoding (one 20 ms frame)" ON)
 option(RESIPSIP_WITH_RTP_TIMEOUT "RTP-timeout gating for the hangup watcher (probe can be switched off)" ON)
+option(RESIPSIP_WITH_DTMF "DTMF RFC 2833 telephone-events (PT 101) + SDP telephone-event" ON)
 
 # The engine needs Opus (default codec) + reflow (transport) +
 # additive voice (audio chain + PLC concealment) to exist at all.
@@ -101,6 +108,9 @@ if(RESIPSIP_WITH_PRESENCE AND NOT RESIPSIP_WITH_CHAT AND NOT RESIPSIP_WITH_HANGU
 endif()
 if(RESIPSIP_WITH_RTP_TIMEOUT AND NOT RESIPSIP_WITH_HANGUP_WATCH)
     message(FATAL_ERROR "RESIPSIP_WITH_RTP_TIMEOUT requires RESIPSIP_WITH_HANGUP_WATCH (the watcher it gates)")
+endif()
+if(RESIPSIP_WITH_DTMF AND NOT RESIPSIP_WITH_RTP_ENGINE)
+    message(FATAL_ERROR "RESIPSIP_WITH_DTMF requires RESIPSIP_WITH_RTP_ENGINE (DTMF rides the RTP engine's send/receive path)")
 endif()
 
 set(CMAKE_CXX_STANDARD 17)
@@ -133,9 +143,12 @@ set(RESIP_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../../..)
 # resipsip_stack.cpp is ALWAYS built: it is the SIP transport layer
 # (fake-hunt Phase 2, F1/F2 — stackAddTransport / stackSetTlsCaPem);
 # without it the transport JNI functions fail to link.
+# resipsip_mos.c (E-model MOS) is ALWAYS built too — pure code, no
+# option (W2 §5/§10, SDK 6 "mos (always)" pattern).
 set(RESIPSIP_SOURCES
     resipsip_jni.cpp
     resipsip_stack.cpp
+    resipsip_mos.c
 )
 
 if(RESIPSIP_WITH_ADDITIVE_VOICE OR RESIPSIP_WITH_RNNOISE OR
@@ -159,6 +172,10 @@ endif()
 
 if(RESIPSIP_WITH_TRANSCODE)
     list(APPEND RESIPSIP_SOURCES resipsip_transcode.cpp)
+endif()
+
+if(RESIPSIP_WITH_DTMF)
+    list(APPEND RESIPSIP_SOURCES resipsip_dtmf.c)
 endif()
 
 add_library(resipsip_jni SHARED ${RESIPSIP_SOURCES})
@@ -229,6 +246,9 @@ if(RESIPSIP_WITH_TRANSCODE)
 endif()
 if(RESIPSIP_WITH_RTP_TIMEOUT)
     target_compile_definitions(resipsip_jni PRIVATE RESIPSIP_WITH_RTP_TIMEOUT=1)
+endif()
+if(RESIPSIP_WITH_DTMF)
+    target_compile_definitions(resipsip_jni PRIVATE RESIPSIP_WITH_DTMF=1)
 endif()
 
 # --- reSIProcate include dirs (mirror the build script's list) --------

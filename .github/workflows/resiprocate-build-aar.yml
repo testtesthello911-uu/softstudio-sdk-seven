@@ -176,6 +176,11 @@ on:
         type: choice
         default: 'on'
         options: ['off', 'on']
+      dtmf:
+        description: "Wave 2: DTMF RFC 2833 telephone-events (PT 101) + SDP telephone-event (requires rtp_engine on)"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
       video:
         description: "Video calling (not available — no video engine in this AAR, see header)"
         type: choice
@@ -400,13 +405,28 @@ jobs:
             $LIBS -lssl -lcrypto -lpthread -lm 2>&1 | tee "$RUNNER_TEMP/watch-compile.log"
           /tmp/watch_test 2>&1 | tee "$RUNNER_TEMP/watch-test.log"
 
-      - name: Host RTCP feedback test (NACK build/parse incl. seq wraparound, RR parse, adaptive-Opus ladder, RTX cache)
+      - name: Host RTCP feedback test (NACK build/parse incl. seq wraparound, RR parse, adaptive-Opus ladder, RTX cache, SR build/parse, RTT, profile ladders, 1 s evaluation, flap)
         if: ${{ inputs.rtcp_fb != 'off' }}
         working-directory: ${{ env.PROJECT }}
         run: |
           set -euo pipefail
           gcc -O2 -Wall -o /tmp/rtcp_test resipsdk/rtcp_test.c resipsdk/src/main/cpp/resipsip_rtcp.c -DRESIPSIP_WITH_RTCP_FB=1 -Iresipsdk/src/main/cpp -lm 2>&1 | tee "$RUNNER_TEMP/rtcp-compile.log"
           /tmp/rtcp_test 2>&1 | tee "$RUNNER_TEMP/rtcp-test.log"
+
+      - name: Host DTMF test (RFC 2833 payload round-trip, sender start/update/end x3, receiver fire-once, mini end-to-end)
+        if: ${{ inputs.dtmf != 'off' }}
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          gcc -O2 -Wall -o /tmp/dtmf_test resipsdk/dtmf_test.c resipsdk/src/main/cpp/resipsip_dtmf.c -DRESIPSIP_WITH_DTMF=1 -Iresipsdk/src/main/cpp -lm 2>&1 | tee "$RUNNER_TEMP/dtmf-compile.log"
+          /tmp/dtmf_test 2>&1 | tee "$RUNNER_TEMP/dtmf-test.log"
+
+      - name: Host MOS test (E-model: clean/5%/10% loss vs SDK 6, profile ordering, clamps, formatStats)
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          gcc -O2 -Wall -o /tmp/mos_test resipsdk/mos_test.c resipsdk/src/main/cpp/resipsip_mos.c -Iresipsdk/src/main/cpp -lm 2>&1 | tee "$RUNNER_TEMP/mos-compile.log"
+          /tmp/mos_test 2>&1 | tee "$RUNNER_TEMP/mos-test.log"
 
       - name: Host standalone VAD test (RMS energy gate, any sample rate)
         if: ${{ inputs.vad != 'off' }}
@@ -560,7 +580,9 @@ jobs:
           fi
           RTCP_SRC=""
           if [ "${{ inputs.rtcp_fb || 'on' }}" = "on" ]; then RTCP_SRC="resipsdk/src/main/cpp/resipsip_rtcp.c"; fi
-          g++ -O2 -std=c++17 -o /tmp/rtp_engine_test resipsdk/rtp_engine_test.c resipsdk/src/main/cpp/resipsip_rtp.cpp resipsdk/src/main/cpp/resipsip_audio.cpp resipsdk/src/main/cpp/resipsip_watch.cpp resipsdk/src/main/cpp/jbuf.c $RTCP_SRC \
+          DTMF_SRC=""
+          if [ "${{ inputs.dtmf || 'on' }}" = "on" ]; then DTMF_SRC="resipsdk/src/main/cpp/resipsip_dtmf.c"; DEFS="$DEFS -DRESIPSIP_WITH_DTMF=1"; fi
+          g++ -O2 -std=c++17 -o /tmp/rtp_engine_test resipsdk/rtp_engine_test.c resipsdk/src/main/cpp/resipsip_rtp.cpp resipsdk/src/main/cpp/resipsip_audio.cpp resipsdk/src/main/cpp/resipsip_watch.cpp resipsdk/src/main/cpp/jbuf.c resipsdk/src/main/cpp/resipsip_mos.c $RTCP_SRC $DTMF_SRC \
             $DEFS -I. -I/tmp/resip-host-build -Icontrib/asio -Icontrib/srtp/include -Iresipsdk/src/main/cpp -I"$D/include" -I"$D/include/opus" -I"$D/include/webrtc-audio-processing-1" \
             $LIBS -lssl -lcrypto -lpthread -lm 2>&1 | tee "$RUNNER_TEMP/rtp-engine-compile.log"
           /tmp/rtp_engine_test 2>&1 | tee "$RUNNER_TEMP/rtp-engine-test.log"
@@ -582,8 +604,12 @@ jobs:
           grep -E "PASS|FAIL|ALL PASSED|correlation" "$RUNNER_TEMP/rtp-engine-test.log" 2>/dev/null || echo "(skipped — rtp_engine off)"
           echo "--- Watch test (chat + silence probe) ---"
           grep -E "PASS|FAIL|ALL PASSED" "$RUNNER_TEMP/watch-test.log" 2>/dev/null || echo "(skipped — watcher and chat off)"
-          echo "--- RTCP feedback (NACK/RR/adaptive-Opus/RTX) ---"
+          echo "--- RTCP feedback (NACK/RR/adaptive-Opus/RTX/SR/RTT/profiles) ---"
           grep -E "PASS|FAIL|ALL PASSED" "$RUNNER_TEMP/rtcp-test.log" 2>/dev/null || echo "(skipped — rtcp_fb off)"
+          echo "--- DTMF (RFC 2833) ---"
+          grep -E "PASS|FAIL|ALL PASSED" "$RUNNER_TEMP/dtmf-test.log" 2>/dev/null || echo "(skipped — dtmf off)"
+          echo "--- MOS (E-model) ---"
+          grep -E "mos .* = |PASS|FAIL|ALL PASSED" "$RUNNER_TEMP/mos-test.log" 2>/dev/null || echo "(mos test missing)"
           echo "--- Standalone VAD ---"
           grep -E "PASS|FAIL|ALL PASSED" "$RUNNER_TEMP/vad-test.log" 2>/dev/null || echo "(skipped — vad off)"
           echo "--- G.711 <-> Opus transcode ---"
@@ -661,10 +687,11 @@ jobs:
           PRESENCE="${{ inputs.presence }}"; PRESENCE="${PRESENCE:-on}"
           TRANSCODE="${{ inputs.transcode }}"; TRANSCODE="${TRANSCODE:-on}"
           RTP_TIMEOUT="${{ inputs.rtp_timeout }}"; RTP_TIMEOUT="${RTP_TIMEOUT:-on}"
-          echo "Selected: ABI=$ABI, audio=$AUDIO, ice=$ICE, dtls=$DTLS, tls=$TLS, additive_voice=$ADDITIVE_VOICE, rnnoise=$RNNOISE, hangup_watch=$HANGUP_WATCH, chat=$CHAT, g711=$G711, g722=$G722, amr_nb=$AMR_NB, g729=$G729, rtp_engine=$RTP_ENGINE, vad=$VAD, rtcp_fb=$RTCP_FB, presence=$PRESENCE, transcode=$TRANSCODE, rtp_timeout=$RTP_TIMEOUT, voice tests=${{ inputs.voice_test != false }}"
+          DTMF="${{ inputs.dtmf }}"; DTMF="${DTMF:-on}"
+          echo "Selected: ABI=$ABI, audio=$AUDIO, ice=$ICE, dtls=$DTLS, tls=$TLS, additive_voice=$ADDITIVE_VOICE, rnnoise=$RNNOISE, hangup_watch=$HANGUP_WATCH, chat=$CHAT, g711=$G711, g722=$G722, amr_nb=$AMR_NB, g729=$G729, rtp_engine=$RTP_ENGINE, vad=$VAD, rtcp_fb=$RTCP_FB, presence=$PRESENCE, transcode=$TRANSCODE, rtp_timeout=$RTP_TIMEOUT, dtmf=$DTMF, voice tests=${{ inputs.voice_test != false }}"
           echo "Opus 1.5.2 (external codec dependency): $AUDIO. Signalling (SIP/DUM/SDP): always on. ICE/STUN/TURN (reflow): $ICE. DTLS-SRTP: $DTLS. SIP/TLS: $TLS."
           echo "Additive voice (WebRTC AEC + AGC, SpeexDSP NS/VAD, SpanDSP PLC): $ADDITIVE_VOICE. RNNoise: $RNNOISE. Hangup watcher: $HANGUP_WATCH. SIP MESSAGE chat: $CHAT. G.711: $G711. G.722: $G722. AMR-NB: $AMR_NB. G.729: $G729. RTP media engine: $RTP_ENGINE."
-          echo "Standalone VAD: $VAD. RTCP feedback (NACK + RTX + adaptive Opus): $RTCP_FB. Presence/BLF/MWI: $PRESENCE. G.711<->Opus transcode: $TRANSCODE. RTP-timeout gating: $RTP_TIMEOUT."
+          echo "Standalone VAD: $VAD. RTCP feedback (NACK + RTX + adaptive Opus): $RTCP_FB. Presence/BLF/MWI: $PRESENCE. G.711<->Opus transcode: $TRANSCODE. RTP-timeout gating: $RTP_TIMEOUT. DTMF RFC 2833: $DTMF. MOS (E-model): always on."
           if [ "${{ inputs.video }}" = "on" ]; then echo "NOTE: video calling is NOT available in this AAR (no video engine — reSIProcate's media path is GStreamer, not built here) — 'video: on' has no effect here."; fi
           echo "AUDIO=$AUDIO" >> "$GITHUB_ENV"
           echo "ICE=$ICE" >> "$GITHUB_ENV"
@@ -684,6 +711,7 @@ jobs:
           echo "PRESENCE=$PRESENCE" >> "$GITHUB_ENV"
           echo "TRANSCODE=$TRANSCODE" >> "$GITHUB_ENV"
           echo "RTP_TIMEOUT=$RTP_TIMEOUT" >> "$GITHUB_ENV"
+          echo "DTMF=$DTMF" >> "$GITHUB_ENV"
 
       - uses: actions/setup-java@v4
         with:
@@ -762,6 +790,7 @@ jobs:
             -PresipsipRtpEngine="$RTP_ENGINE" \
             -PresipsipVad="$VAD" -PresipsipRtcpFb="$RTCP_FB" -PresipsipPresence="$PRESENCE" \
             -PresipsipTranscode="$TRANSCODE" -PresipsipRtpTimeout="$RTP_TIMEOUT" \
+            -PresipsipDtmf="$DTMF" \
             2>&1 | tee "$RUNNER_TEMP/aar-build.log"
 
       - name: Check what is inside the AAR

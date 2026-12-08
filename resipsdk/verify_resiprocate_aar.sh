@@ -7,7 +7,7 @@
 #   RESIP_ADDITIVE_VOICE=on RESIP_RNNOISE=on RESIP_HANGUP_WATCH=on \
 #   RESIP_CHAT=on RESIP_G711=on RESIP_G722=on RESIP_AMR_NB=on \
 #   RESIP_G729=on RESIP_RTP_ENGINE=on RESIP_VAD=on RESIP_RTCP_FB=on \
-#   RESIP_PRESENCE=on RESIP_TRANSCODE=on RESIP_RTP_TIMEOUT=on \
+#   RESIP_PRESENCE=on RESIP_TRANSCODE=on RESIP_RTP_TIMEOUT=on RESIP_DTMF=on \
 #   ./verify_resiprocate_aar.sh
 # Every feature that is ON must have its marker symbol in the AAR;
 # every feature that is OFF must NOT have it (negative check). A missing
@@ -58,6 +58,10 @@
 #   Presence (round 2) JNI presenceSubscribe + resip_presence_subscribe
 #                  (resipsip_watch.cpp, #ifdef RESIPSIP_WITH_PRESENCE)
 #   Transcode (round 2) JNI transcodeNewG711U + resip_transcode_new
+#   DTMF (Wave 2)  JNI rtpEngineSendDtmf + resip_dtmf_build_payload
+#                  (resipsip_dtmf.c, only compiled when dtmf=on)
+#   MOS (Wave 2)   resip_mos_estimate — ALWAYS ON (pure code, no
+#                  option), so it is a need-only marker (no forbid).
 #                  (resipsip_transcode.cpp, only compiled when
 #                  transcode=on)
 #   RTP timeout (round 2) JNI hangupWatchSetRtpTimeout +
@@ -99,7 +103,7 @@ forbid() { # forbid <feature-env-value> <marker> <feature-name> <where>
 AAR="$RESIP_AAR"
 [ -f "$AAR" ] || { echo "FAIL: AAR not found: $AAR"; exit 1; }
 echo "Verifying $AAR (ABIs: $ABIS)"
-echo "Selection: audio=${RESIP_AUDIO:-on} ice=${RESIP_ICE:-on} dtls=${RESIP_DTLS:-on} tls=${RESIP_TLS:-on} additive_voice=${RESIP_ADDITIVE_VOICE:-on} rnnoise=${RESIP_RNNOISE:-on} hangup_watch=${RESIP_HANGUP_WATCH:-on} chat=${RESIP_CHAT:-on} g711=${RESIP_G711:-on} g722=${RESIP_G722:-on} amr_nb=${RESIP_AMR_NB:-on} g729=${RESIP_G729:-on} rtp_engine=${RESIP_RTP_ENGINE:-on} vad=${RESIP_VAD:-on} rtcp_fb=${RESIP_RTCP_FB:-on} presence=${RESIP_PRESENCE:-on} transcode=${RESIP_TRANSCODE:-on} rtp_timeout=${RESIP_RTP_TIMEOUT:-on}"
+echo "Selection: audio=${RESIP_AUDIO:-on} ice=${RESIP_ICE:-on} dtls=${RESIP_DTLS:-on} tls=${RESIP_TLS:-on} additive_voice=${RESIP_ADDITIVE_VOICE:-on} rnnoise=${RESIP_RNNOISE:-on} hangup_watch=${RESIP_HANGUP_WATCH:-on} chat=${RESIP_CHAT:-on} g711=${RESIP_G711:-on} g722=${RESIP_G722:-on} amr_nb=${RESIP_AMR_NB:-on} g729=${RESIP_G729:-on} rtp_engine=${RESIP_RTP_ENGINE:-on} vad=${RESIP_VAD:-on} rtcp_fb=${RESIP_RTCP_FB:-on} presence=${RESIP_PRESENCE:-on} transcode=${RESIP_TRANSCODE:-on} rtp_timeout=${RESIP_RTP_TIMEOUT:-on} dtmf=${RESIP_DTMF:-on}"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -257,6 +261,22 @@ for so in $(find "$WORK/so" -name 'libresipsip_jni.so'); do
 	forbid "${RESIP_RTCP_FB:-on}" "resip_opus_adapt" "adaptive Opus (resipsip_rtcp)" "$SYM"
 	need "${RESIP_RTCP_FB:-on}" "resip_rtx_store" "RTX cache (resipsip_rtcp)" "$SYM"
 	forbid "${RESIP_RTCP_FB:-on}" "resip_rtx_store" "RTX cache (resipsip_rtcp)" "$SYM"
+	need "${RESIP_RTCP_FB:-on}" "resip_rtcp_build_sr" "RTCP Sender Report (resipsip_rtcp)" "$SYM"
+	forbid "${RESIP_RTCP_FB:-on}" "resip_rtcp_build_sr" "RTCP Sender Report (resipsip_rtcp)" "$SYM"
+	# DTMF (Wave 2): RFC 2833 telephone-events.
+	need "${RESIP_DTMF:-on}" "Java_com_softstudio_resipsip_ResipSip_rtpEngineSendDtmf" "ResipSip.rtpEngineSendDtmf JNI" "$SYM"
+	forbid "${RESIP_DTMF:-on}" "Java_com_softstudio_resipsip_ResipSip_rtpEngineSendDtmf" "ResipSip.rtpEngineSendDtmf JNI" "$SYM"
+	need "${RESIP_DTMF:-on}" "resip_dtmf_build_payload" "DTMF payload (resipsip_dtmf)" "$SYM"
+	forbid "${RESIP_DTMF:-on}" "resip_dtmf_build_payload" "DTMF payload (resipsip_dtmf)" "$SYM"
+	need "${RESIP_DTMF:-on}" "Java_com_softstudio_resipsip_ResipSip_rtpEnginePollDtmf" "ResipSip.rtpEnginePollDtmf JNI" "$SYM"
+	forbid "${RESIP_DTMF:-on}" "Java_com_softstudio_resipsip_ResipSip_rtpEnginePollDtmf" "ResipSip.rtpEnginePollDtmf JNI" "$SYM"
+	# MOS (Wave 2): E-model, always on — need-only (no forbid: the
+	# symbol is present in every build, ON or OFF).
+	need "on" "resip_mos_estimate" "E-model MOS (resipsip_mos)" "$SYM"
+	need "${RESIP_RTP_ENGINE:-on}" "Java_com_softstudio_resipsip_ResipSip_rtpEngineSetProfile" "ResipSip.rtpEngineSetProfile JNI" "$SYM"
+	forbid "${RESIP_RTP_ENGINE:-on}" "Java_com_softstudio_resipsip_ResipSip_rtpEngineSetProfile" "ResipSip.rtpEngineSetProfile JNI" "$SYM"
+	need "${RESIP_RTP_ENGINE:-on}" "Java_com_softstudio_resipsip_ResipSip_rtpEngineMos" "ResipSip.rtpEngineMos JNI" "$SYM"
+	forbid "${RESIP_RTP_ENGINE:-on}" "Java_com_softstudio_resipsip_ResipSip_rtpEngineMos" "ResipSip.rtpEngineMos JNI" "$SYM"
 	# Presence / BLF / MWI (round 2)
 	need "${RESIP_PRESENCE:-on}" "Java_com_softstudio_resipsip_ResipSip_presenceSubscribe" "ResipSip.presenceSubscribe JNI" "$SYM"
 	forbid "${RESIP_PRESENCE:-on}" "Java_com_softstudio_resipsip_ResipSip_presenceSubscribe" "ResipSip.presenceSubscribe JNI" "$SYM"

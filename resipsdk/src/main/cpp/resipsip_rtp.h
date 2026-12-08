@@ -81,7 +81,16 @@ extern "C" {
 #define RESIP_RTP_PT_G722   9
 #define RESIP_RTP_PT_G729   18
 #define RESIP_RTP_PT_AMR_NB 97
+#define RESIP_RTP_PT_TELEPHONE_EVENT 101
 #define RESIP_RTP_PT_OPUS   111
+
+// Adaptive-Opus profiles (Wave 2 §2.1, SDK 6 ladder): LOW 12-32k /
+// JB 60 ms, MEDIUM 12-40k / 50 ms, HIGH 12-64k / 40 ms, BEST
+// 20-96k / 30 ms. Default profile is HIGH.
+#define RESIP_RTP_PROFILE_LOW    0
+#define RESIP_RTP_PROFILE_MEDIUM 1
+#define RESIP_RTP_PROFILE_HIGH   2
+#define RESIP_RTP_PROFILE_BEST   3
 
 // SDES-SRTP suite (only one in v1).
 #define RESIP_SRTP_AES_CM_128_HMAC_SHA1_80 1
@@ -168,8 +177,42 @@ int resip_rtp_engine_push_mic(resip_rtp_engine_t* e, const int16_t* pcm, int n);
 // number of samples written (0 when nothing is ready yet).
 int resip_rtp_engine_poll_playout(resip_rtp_engine_t* e, int16_t* pcm, int n);
 // One-line stats into buf: "sent=.. recv=.. lost=.. jitter=..ms
-// delay=..ms underruns=..". Always NUL-terminated.
+// delay=..ms underruns=.. ... opusbr=.. rtt=.. mos=.. dropped_pt=..".
+// rtt is the last measured RTT in ms (-1 = unknown); mos is the last
+// E-model MOS (-1.00 = not computed yet); dropped_pt counts received
+// RTP packets whose payload type matched neither the call codec nor
+// telephone-event. Always NUL-terminated.
 void resip_rtp_engine_stats(resip_rtp_engine_t* e, char* buf, int cap);
+
+// --- Wave 2: adaptive Opus v2 + DTMF + MOS (W2 §2/§4/§5) ----------
+// Set the Opus profile (RESIP_RTP_PROFILE_*). The ladder + JB target
+// change together; mid-call the ladder restarts at the profile's
+// start level (change it in silence, like SDK 6's switchGate).
+// Returns 0 on success, <0 on a bad profile / NULL engine.
+int resip_rtp_engine_set_profile(resip_rtp_engine_t* e, int profile);
+// Last measured RTT in ms from the peer RR's LSR/DLSR (RFC 3550
+// §6.4.1), -1 = unknown yet (no SR/RR exchange with LSR so far).
+int resip_rtp_engine_rtt_ms(resip_rtp_engine_t* e);
+// Last E-model MOS (1.0..4.5), recomputed at most every 2 s from
+// the loss window + JB target + RTT; -1 = not computed yet.
+double resip_rtp_engine_mos(resip_rtp_engine_t* e);
+// RTCP quality string: "loss=<n>;jitter=<ms>;rtt=<ms>;mos=<x.xx>"
+// (same shape as ResipMos.formatStats). Returns 0 on success.
+int resip_rtp_engine_quality(resip_rtp_engine_t* e, char* buf, int cap);
+
+// Send one DTMF digit as RFC 2833 telephone-events (PT 101):
+// start -> update -> end x3, on the audio stream's SSRC/seq series,
+// audio keeps flowing. duration_ms <= 0 = 250 ms default. Returns
+// 0 on success, -1 NULL engine, -2 invalid digit, -3 engine not
+// started, -4 another digit is still queued behind the current one.
+int resip_rtp_engine_send_dtmf(resip_rtp_engine_t* e, char digit,
+                               int duration_ms);
+// Poll a received DTMF digit (fires once per tone, on the end bit):
+// the digit, or 0 when none has arrived.
+char resip_rtp_engine_poll_dtmf(resip_rtp_engine_t* e);
+// Telephone-event payload type (default 101, negotiable 96..127).
+// Returns 0 on success, <0 on a bad PT / NULL engine.
+int resip_rtp_engine_set_dtmf_pt(resip_rtp_engine_t* e, int pt);
 
 #ifdef __cplusplus
 }
