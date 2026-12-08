@@ -1,0 +1,18 @@
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = 'ResipSip'
+// Public build repo: only the SDK library module is built here
+// (./gradlew -c settings-sdk.gradle :resipsdk:assembleRelease).
+// The demo app is not part of this repo.
+include ':resipsdk'

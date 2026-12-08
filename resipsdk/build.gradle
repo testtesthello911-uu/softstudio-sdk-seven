@@ -1,0 +1,150 @@
+plugins {
+    id 'com.android.library'
+}
+
+android {
+    namespace 'com.softstudio.resipsip'
+    compileSdk 34
+
+    // ABI selection (workflow_dispatch input "abi" passes -PresipsipAbis=...).
+    //   arm64-v8a, armeabi-v7a, or both (default for the workflow = both).
+    // Default when no property is given stays arm64-v8a, so a plain Android
+    // Studio build keeps working without the 32-bit dependencies.
+    def abis = (project.findProperty('resipsipAbis') ?: 'arm64-v8a').toString().split(',') as List
+
+    // Selectable features (workflow_dispatch inputs, default = all on):
+    //   audio:          Opus 1.5.2 codec in the JNI (-PresipsipAudio=on/off)
+    //   ice:            reflow ICE/STUN/TURN client — STUN via rtpEngineNew(),
+    //                   TURN allocation via rtpEngineNewTurn() (relay address
+    //                   from rtpEngineLocalAddress()) (-PresipsipIce=on/off)
+    //   dtls:           DTLS-SRTP via reflow (-PresipsipDtls=on/off; forced off when tls=off)
+    //   tls:            SIP over TLS via OpenSSL — stackAddTransport(TLS) +
+    //                   stackSetTlsCaPem() (-PresipsipTls=on/off)
+    //   additive_voice: WebRTC AEC + AGC, SpeexDSP NS/VAD/resampler, SpanDSP
+    //                   PLC (-PresipsipAdditiveVoice=on/off, default on)
+    //   rnnoise:        RNNoise denoise, 48 kHz mono (-PresipsipRnnoise=on/off, default on)
+    //   hangup_watcher: realtime hangup watcher — DUM BYE/CANCEL trace +
+    //                   stack session-timer refresh + RTP silence probe
+    //                   (-PresipsipHangupWatcher=on/off, default on)
+    //   chat:           SIP MESSAGE via DUM (-PresipsipChat=on/off, default on)
+    //   g711:           G.711 u-law/A-law, pure code (-PresipsipG711=on/off, default on)
+    //   g722:           G.722 via SpanDSP (-PresipsipG722=on/off, default on)
+    //   amr_nb:         AMR-NB via opencore-amr (-PresipsipAmrNb=on/off, default on)
+    //   g729:           G.729 via bcg729 (-PresipsipG729=on/off, default on)
+    //   rtp_engine:     RTP media engine — RTP/RTCP + adaptive jitter
+    //                   buffer + Opus/G.711/G.722/AMR-NB/G.729 in the
+    //                   call path, on the reflow Flow (plain / SDES-SRTP
+    //                   / DTLS-SRTP) (-PresipsipRtpEngine=on/off,
+    //                   default on; requires audio + ice +
+    //                   additive_voice on — CMake fails loudly otherwise)
+    //   vad:            standalone VAD, RMS energy gate, any rate
+    //                   (-PresipsipVad=on/off, default on)
+    //   rtcp_fb:        RTCP feedback — NACK + RTX retransmit + adaptive
+    //                   Opus bitrate (-PresipsipRtcpFb=on/off, default on;
+    //                   requires rtp_engine on)
+    //   presence:       Presence / BLF / MWI, outgoing SUBSCRIBE
+    //                   (-PresipsipPresence=on/off, default on)
+    //   transcode:      G.711 <-> Opus transcoding, one 20 ms frame
+    //                   (-PresipsipTranscode=on/off, default on; requires
+    //                   g711 + audio + additive_voice on)
+    //   rtp_timeout:    RTP-timeout gating for the hangup watcher
+    //                   (-PresipsipRtpTimeout=on/off, default on; requires
+    //                   hangup_watcher on)
+    // video and conference are NOT available in this AAR (no video engine,
+    // no mixer) and have no options here.
+    def audio = (project.findProperty('resipsipAudio') ?: 'on').toString()
+    def ice = (project.findProperty('resipsipIce') ?: 'on').toString()
+    def dtls = (project.findProperty('resipsipDtls') ?: 'on').toString()
+    def tls = (project.findProperty('resipsipTls') ?: 'on').toString()
+    def additiveVoice = (project.findProperty('resipsipAdditiveVoice') ?: 'on').toString()
+    def rnnoise = (project.findProperty('resipsipRnnoise') ?: 'on').toString()
+    def hangupWatcher = (project.findProperty('resipsipHangupWatcher') ?: 'on').toString()
+    def chat = (project.findProperty('resipsipChat') ?: 'on').toString()
+    def g711 = (project.findProperty('resipsipG711') ?: 'on').toString()
+    def g722 = (project.findProperty('resipsipG722') ?: 'on').toString()
+    def amrNb = (project.findProperty('resipsipAmrNb') ?: 'on').toString()
+    def g729 = (project.findProperty('resipsipG729') ?: 'on').toString()
+    def rtpEngine = (project.findProperty('resipsipRtpEngine') ?: 'on').toString()
+    def vad = (project.findProperty('resipsipVad') ?: 'on').toString()
+    def rtcpFb = (project.findProperty('resipsipRtcpFb') ?: 'on').toString()
+    def presence = (project.findProperty('resipsipPresence') ?: 'on').toString()
+    def transcode = (project.findProperty('resipsipTranscode') ?: 'on').toString()
+    def rtpTimeout = (project.findProperty('resipsipRtpTimeout') ?: 'on').toString()
+
+    defaultConfig {
+        minSdk 24
+        ndk { abiFilters(*abis) }  // spread: abiFilters takes String... varargs, a List arg does not resolve
+        // BuildConfig flags (Features.java reads these; an OFF build
+        // reports its features as off). FEATURE_AUDIO is always true —
+        // the OFF build keeps audio on and turns everything else off.
+        buildConfigField 'boolean', 'FEATURE_AUDIO', 'true'
+        buildConfigField 'boolean', 'FEATURE_ICE', "${ice == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_DTLS', "${dtls == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_TLS', "${tls == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_ADDITIVE_VOICE', "${additiveVoice == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_RNNOISE', "${rnnoise == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_HANGUP_WATCH', "${hangupWatcher == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_CHAT', "${chat == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_G711', "${g711 == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_G722', "${g722 == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_AMR_NB', "${amrNb == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_G729', "${g729 == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_RTP_ENGINE', "${rtpEngine == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_VAD', "${vad == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_RTCP_FB', "${rtcpFb == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_PRESENCE', "${presence == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_TRANSCODE', "${transcode == 'on'}"
+        buildConfigField 'boolean', 'FEATURE_RTP_TIMEOUT', "${rtpTimeout == 'on'}"
+        externalNativeBuild {
+            cmake {
+                // Build ONLY the JNI shared library (and the static libs it
+                // links). Without this, AGP builds every CMake target in
+                // the project — including host/server executables that have
+                // no place in an AAR (reTurnServer, sipdialer, prompt2wav,
+                // aresfuzz tools). reTurnServer's POST_BUILD step copies
+                // its config files to ${CMAKE_BINARY_DIR}/reTurn, a
+                // directory that does not exist in the AGP build layout,
+                // so the whole AAR build failed there (run 44833629982).
+                targets 'resipsip_jni'
+                arguments '-DANDROID_STL=c++_shared',
+                    "-DRESIPSIP_WITH_OPUS=${audio == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_REFLOW=${ice == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_DTLS=${dtls == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_SSL=${tls == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_ADDITIVE_VOICE=${additiveVoice == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_RNNOISE=${rnnoise == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_HANGUP_WATCH=${hangupWatcher == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_CHAT=${chat == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_G711=${g711 == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_G722=${g722 == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_AMR_NB=${amrNb == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_G729=${g729 == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_RTP_ENGINE=${rtpEngine == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_VAD=${vad == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_RTCP_FB=${rtcpFb == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_PRESENCE=${presence == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_TRANSCODE=${transcode == 'on' ? 'ON' : 'OFF'}",
+                    "-DRESIPSIP_WITH_RTP_TIMEOUT=${rtpTimeout == 'on' ? 'ON' : 'OFF'}"
+            }
+        }
+        consumerProguardFiles 'consumer-rules.pro'
+    }
+
+    buildFeatures {
+        prefab = true
+        buildConfig = true
+    }
+
+    externalNativeBuild {
+        cmake { path 'src/main/cpp/CMakeLists.txt' }   // CMake 3.22.1 (SDK Manager > SDK Tools > CMake) + NDK
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+dependencies {
+    implementation 'androidx.annotation:annotation:1.8.0'
+}

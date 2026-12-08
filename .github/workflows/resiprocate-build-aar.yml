@@ -1,0 +1,857 @@
+name: Build reSIProcate (AAR)
+# ONE run makes the AAR (Actions > this run > Artifacts, and the
+# `resiprocate-aar-latest` GitHub Release — releases bypass the 500 MB Actions
+# artifact-storage quota, so the Release is the reliable download route):
+#   ResipSip-SDK-aar -> ResipSip-SDK.aar   (reSIProcate 1.15.0 signalling +
+#                                            resipmedia RTP/SDP + reflow
+#                                            ICE/STUN/TURN + Opus 1.5.2 codec,
+#                                            libresipsip_jni.so — no RTP media
+#                                            engine, no video engine)
+# AAR ONLY — no APK (user instruction 2026-11-21: APKs waste space, his
+# space is limited; build only the AAR from now on). The app/ test-app
+# sources stay in the repo unbuilt.
+# The workflow installs everything itself: JDK 17, Android SDK 34, Build-Tools, NDK 26, CMake 3.22.1, Gradle 8.9.
+# This file is the LIBRARY copy of .github/workflows/resiprocate-build-aar.yml.
+# GitHub Actions only discovers workflows in the repo-root .github/workflows/,
+# so every library's workflow must ALSO live there (unique name per library).
+# The copy inside the library folder is the project's own copy; keep both in sync.
+#
+# SELECTABLE AT DISPATCH (workflow_dispatch inputs):
+#   abi            32-bit (armeabi-v7a) / 64-bit (arm64-v8a) / both (default = both)
+#   voice_test     run the host voice-quality tests (default true)
+#   audio          Opus 1.5.2 codec in the JNI (default on; off = no opusEncode/opusDecode)
+#   ice            reflow ICE/STUN/TURN client (default on; off = no FlowManager)
+#   dtls           DTLS-SRTP via reflow (default on; forced off when tls=off)
+#   tls            SIP over TLS via OpenSSL (default on; off = no OpenSSL in the AAR)
+#   additive_voice WebRTC AEC + AGC, SpeexDSP NS/VAD/resampler, SpanDSP PLC
+#                  (default on; off = plain Opus, no audio chain)
+#   rnnoise        RNNoise denoise, 48 kHz mono (default on)
+#   hangup_watcher realtime hangup watcher — DUM BYE/CANCEL trace + stack
+#                  session-timer refresh (20 s) + RTP silence probe (3.5 s)
+#                  (default on)
+#   chat           SIP MESSAGE via DUM (default on; the app UI is separate)
+#   g711           G.711 u-law/A-law, pure code (default on)
+#   g722           G.722 via SpanDSP (default on)
+#   amr_nb         AMR-NB via opencore-amr (default on)
+#   g729           G.729 via bcg729 (default on)
+#   rtp_engine     RTP media engine — RTP/RTCP send/receive on the
+#                  reflow Flow, adaptive jitter buffer (vendored
+#                  jbuf.c), Opus/G.711/G.722/AMR-NB/G.729 in the
+#                  call path, plain / SDES-SRTP / DTLS-SRTP
+#                  (default on; requires audio + ice +
+#                  additive_voice on)
+#   video          NOT available in this AAR: reSIProcate's media path is
+#                  GStreamer (NOT built here), so there is no video engine
+#                  and no conference mixer. Selecting "on" only prints a
+#                  notice; nothing is invented.
+# Default build (no inputs, e.g. on push) = full build: both ABIs, all features on.
+#
+# Voice quality (main goal): this AAR now HAS a live RTP media engine
+# (resipsip_rtp.cpp + vendored jbuf.c, added 2026-11-23 per the ENGINE
+# RULE — reSIProcate's own media path is GStreamer, NOT built here, so
+# the engine runs on the reflow Flow instead). It ships Opus 1.5.2 as
+# an EXTERNAL codec dependency (encode/decode via the JNI), RTP/SDP
+# plumbing (resipmedia RTPPortManager + SDP), the reflow ICE/STUN/TURN
+# client, the additive-voice audio chain (WebRTC AEC + AGC, SpeexDSP
+# NS/VAD, SpanDSP PLC), RNNoise, and the extra codecs (G.711/G.722/
+# AMR-NB/G.729). The voice-test job below measures it honestly: host
+# Opus loopback (bytes per 20 ms frame, round-trip error, FEC vs PLC)
+# + a reSIProcate signalling smoke test + host tests for the audio
+# chain, RNNoise, codecs, the watcher (MESSAGE loopback + silence
+# probe), the jitter buffer, and the RTP engine itself (Opus
+# loopback over localhost UDP — plain, SDES-SRTP, DTLS-SRTP, G.711).
+# Video and conference are still NOT in this AAR (no video engine,
+# no mixer). A real SIP call still needs the app to drive the
+# signalling (DUM) + audio I/O; the RTP path itself is in the AAR.
+#
+# Dependencies (all pinned, built by resipsdk/build_deps.sh):
+#   OpenSSL 3.5.0 (same pin as the eXosip workflow), Opus 1.5.2,
+#   webrtc-audio-processing 1.3, SpanDSP 3.1.1 (+ libtiff 4.7.0 +
+#   libjpeg-turbo 3.0.4 + zlib 1.3.1), SpeexDSP 1.2.1, RNNoise (vendored
+#   zip, master 2024-03-22), opencore-amr 0.1.6, bcg729 1.1.1.
+#   In-repo (contrib/): libsrtp2 (DTLS-SRTP), asio (reflow/reTurn).
+# Artifact storage rule: EVERY upload-artifact step has retention-days: 7
+# and continue-on-error: true (the Actions artifact meter lags after the
+# 2026-11-20 cleanup of 1,060 MB); one artifact per job, no duplicates.
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "ABI: 32-bit, 64-bit, or both"
+        type: choice
+        default: both
+        options: [both, arm64-v8a, armeabi-v7a]
+      voice_test:
+        description: "Run host voice-quality tests (Opus loopback, FEC vs PLC) + reSIProcate smoke test"
+        type: boolean
+        default: true
+      audio:
+        description: "Audio section: Opus 1.5.2 codec in the JNI"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      ice:
+        description: "Advanced: reflow ICE/STUN/TURN client"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      dtls:
+        description: "Advanced: DTLS-SRTP via reflow (forced off when tls=off)"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      tls:
+        description: "Advanced: SIP over TLS via OpenSSL"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      additive_voice:
+        description: "Additive voice: WebRTC AEC + AGC, SpeexDSP NS/VAD/resampler, SpanDSP PLC"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      rnnoise:
+        description: "RNNoise denoise (48 kHz mono 10 ms frames)"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      hangup_watcher:
+        description: "Realtime hangup watcher (DUM BYE/CANCEL trace + session-timer refresh + RTP silence probe)"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      chat:
+        description: "Chat section: SIP MESSAGE via DUM (app UI is separate)"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      g711:
+        description: "G.711 u-law/A-law codec (pure code)"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      g722:
+        description: "G.722 codec via SpanDSP"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      amr_nb:
+        description: "AMR-NB codec via opencore-amr"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      g729:
+        description: "G.729 codec via bcg729"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      rtp_engine:
+        description: "RTP media engine (RTP/RTCP + jitter buffer + Opus/G.711 in the call path; requires audio + ice + additive_voice on)"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      vad:
+        description: "Round 2: standalone VAD (RMS energy gate, any sample rate)"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      rtcp_fb:
+        description: "Round 2: RTCP feedback — NACK + RTX retransmit + adaptive Opus bitrate (requires rtp_engine on)"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      presence:
+        description: "Round 2: Presence / BLF / MWI (outgoing SUBSCRIBE, DUM ClientSubscription)"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      transcode:
+        description: "Round 2: G.711 <-> Opus transcoding, one 20 ms frame (requires g711 + audio + additive_voice on)"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      rtp_timeout:
+        description: "Round 2: RTP-timeout gating for the hangup watcher (requires hangup_watcher on)"
+        type: choice
+        default: 'on'
+        options: ['off', 'on']
+      video:
+        description: "Video calling (not available — no video engine in this AAR, see header)"
+        type: choice
+        default: 'off'
+        options: ['off', 'on']
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_API: "34"
+  BUILD_TOOLS: "34.0.0"
+  NDK_VERSION: "26.1.10909125"      # same NDK as the eXosip/belle-sip workflows (AGP 8.5.2 default)
+  CMAKE_VERSION: "3.22.1"           # resipsdk/src/main/cpp/CMakeLists.txt
+  PROJECT: "."
+
+jobs:
+  # ---------- 0) Host tests: reSIProcate smoke test + Opus voice-quality test + feature tests ----------
+  voice-test:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.voice_test != false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config gcc g++ zlib1g-dev libssl-dev autoconf automake libtool m4 binutils unzip python3-venv ca-certificates
+
+      - name: Feature selection (host build matches the AAR build)
+        run: |
+          echo "audio=${{ inputs.audio || 'on' }} ice=${{ inputs.ice || 'on' }} dtls=${{ inputs.dtls || 'on' }} tls=${{ inputs.tls || 'on' }} additive_voice=${{ inputs.additive_voice || 'on' }} rnnoise=${{ inputs.rnnoise || 'on' }} hangup_watcher=${{ inputs.hangup_watcher || 'on' }} chat=${{ inputs.chat || 'on' }} g711=${{ inputs.g711 || 'on' }} g722=${{ inputs.g722 || 'on' }} amr_nb=${{ inputs.amr_nb || 'on' }} g729=${{ inputs.g729 || 'on' }} rtp_engine=${{ inputs.rtp_engine || 'on' }} vad=${{ inputs.vad || 'on' }} rtcp_fb=${{ inputs.rtcp_fb || 'on' }} presence=${{ inputs.presence || 'on' }} transcode=${{ inputs.transcode || 'on' }} rtp_timeout=${{ inputs.rtp_timeout || 'on' }}"
+
+      - name: Build dependencies for host (Opus + additive voice + codecs)
+        working-directory: ${{ env.PROJECT }}
+        env:
+          RESIPSIP_DEPS_DIR: ${{ runner.temp }}/resipdeps
+          RESIPSIP_ADDITIVE_VOICE: ${{ inputs.additive_voice || 'on' }}
+          RESIPSIP_RNNOISE: ${{ inputs.rnnoise || 'on' }}
+          RESIPSIP_G722: ${{ inputs.g722 || 'on' }}
+          RESIPSIP_AMR_NB: ${{ inputs.amr_nb || 'on' }}
+          RESIPSIP_G729: ${{ inputs.g729 || 'on' }}
+          RESIPSIP_TLS: ${{ inputs.tls || 'on' }}
+        run: |
+          set -euo pipefail
+          chmod +x resipsdk/build_deps.sh
+          HOST=1 ./resipsdk/build_deps.sh 2>&1 | tee "$RUNNER_TEMP/deps-host.log"
+          echo "RESIPSIP_DEPS_DIR=${{ runner.temp }}/resipdeps" >> "$GITHUB_ENV"
+
+      - name: Build reSIProcate for host
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          ICE="${{ inputs.ice }}"; ICE="${ICE:-on}"
+          DTLS="${{ inputs.dtls }}"; DTLS="${DTLS:-on}"
+          TLS="${{ inputs.tls }}"; TLS="${TLS:-on}"
+          if [ "$TLS" = "off" ]; then DTLS="off"; fi
+          if [ "$ICE" = "on" ]; then REFLOW=ON; else REFLOW=OFF; fi
+          if [ "$DTLS" = "on" ]; then USE_DTLS=ON; else USE_DTLS=OFF; fi
+          if [ "$TLS" = "on" ]; then WITH_SSL=ON; else WITH_SSL=OFF; fi
+          echo "Host build: REFLOW=$REFLOW USE_DTLS=$USE_DTLS WITH_SSL=$WITH_SSL"
+          echo "REFLOW=$REFLOW" >> "$GITHUB_ENV"
+          cmake -S . -B /tmp/resip-host-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DCMAKE_CXX_STANDARD=17 \
+            -DWITH_SSL=$WITH_SSL -DWITH_C_ARES=OFF -DUSE_POPT=OFF -DUSE_MAXMIND_GEOIP=OFF \
+            -DUSE_DTLS=$USE_DTLS -DUSE_IPV6=ON -DUSE_CONTRIB=ON -DUSE_CONTRIB_NETXX=ON \
+            -DBUILD_REPRO=OFF -DBUILD_RETURN=$REFLOW -DBUILD_REFLOW=$REFLOW -DBUILD_MEDIA=ON \
+            -DBUILD_REND=OFF -DBUILD_TFM=OFF -DBUILD_P2P=OFF -DBUILD_RECON=OFF \
+            -DBUILD_RECONSERVER=OFF -DBUILD_CLICKTOCALL=OFF -DBUILD_ICHAT_GW=OFF \
+            -DBUILD_TELEPATHY_CM=OFF -DBUILD_TESTING=OFF -DBUILD_QPID_PROTON=OFF \
+            -DRESIP_ASSERT_SYSLOG=OFF -DREGENERATE_MEDIA_SAMPLES=OFF -DBUILD_DSO_PLUGINS=OFF \
+            -DUSE_MYSQL=OFF -DUSE_POSTGRESQL=OFF -DUSE_SOCI_POSTGRESQL=OFF -DUSE_SOCI_MYSQL=OFF \
+            -DUSE_NETSNMP=OFF -DUSE_GSTREAMER=OFF -DUSE_KURENTO=OFF -DUSE_LIBWEBRTC=OFF \
+            -DUSE_SIPXTAPI=OFF -DUSE_SIGCOMP=OFF -DUSE_FMT=OFF -DTEST_APPS=OFF \
+            2>&1 | tee "$RUNNER_TEMP/resip-host-cmake.log"
+          # Record the effective flags in the log (DTLS has no .so marker —
+          # the verify script's NOTE points here as the record).
+          echo "Host build flags: REFLOW=$REFLOW USE_DTLS=$USE_DTLS WITH_SSL=$WITH_SSL" >> "$RUNNER_TEMP/resip-host-cmake.log"
+          # Loud check: OpenSSL must be found when TLS is on (never build silently without it).
+          if [ "$WITH_SSL" = "ON" ]; then
+            grep -q "Found OpenSSL" "$RUNNER_TEMP/resip-host-cmake.log" || { echo "OpenSSL NOT found in host configure (WITH_SSL=ON)"; exit 1; }
+          fi
+          cmake --build /tmp/resip-host-build -j"$(nproc)" 2>&1 | tee "$RUNNER_TEMP/resip-host-build.log"
+          for lib in rutil/librutil.a resip/stack/libresip.a resip/dum/libdum.a media/libresipmedia.a rutil/dns/ares/libresipares.a; do
+            ls -l "/tmp/resip-host-build/$lib" || { echo "missing host lib $lib"; exit 1; }
+          done
+          if [ "$REFLOW" = "ON" ]; then
+            for lib in reflow/libreflow.a reTurn/client/libreTurnClient.a reTurn/libreTurnCommon.a contrib/srtp/libsrtp2.a; do
+              ls -l "/tmp/resip-host-build/$lib" || { echo "missing host lib $lib"; exit 1; }
+            done
+          fi
+
+      - name: reSIProcate signalling smoke test
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          D="$RESIPSIP_DEPS_DIR/host"
+          DEFS="-DHAVE_VERSION_H -D_RESIP_MONOTONIC_CLOCK -DUSE_ARES -DUSE_IPV6"
+          if [ "${{ inputs.tls || 'on' }}" = "on" ]; then DEFS="$DEFS -DUSE_SSL"; fi
+          if [ "${{ inputs.dtls || 'on' }}" = "on" ] && [ "${{ inputs.tls || 'on' }}" = "on" ]; then DEFS="$DEFS -DUSE_DTLS"; fi
+          # Static-archive link order matters: each .a only resolves symbols
+          # for objects seen BEFORE it, so dependents come first and their
+          # dependencies last: resipmedia/dum/resip -> reflow/reTurn/srtp2
+          # -> rutil (crc32_fast, used by reTurn's StunMessage) -> resipares
+          # (c-ares, used by rutil's AresDns). Putting rutil/resipares
+          # first (as before) left ares + crc32_fast undefined.
+          LIBS="/tmp/resip-host-build/media/libresipmedia.a /tmp/resip-host-build/resip/dum/libdum.a /tmp/resip-host-build/resip/stack/libresip.a"
+          if [ "$REFLOW" = "ON" ]; then
+            DEFS="$DEFS -DRESIP_WITH_REFLOW=1"
+            LIBS="$LIBS /tmp/resip-host-build/reflow/libreflow.a /tmp/resip-host-build/reTurn/client/libreTurnClient.a /tmp/resip-host-build/reTurn/libreTurnCommon.a /tmp/resip-host-build/contrib/srtp/libsrtp2.a"
+          fi
+          LIBS="$LIBS /tmp/resip-host-build/rutil/librutil.a /tmp/resip-host-build/rutil/dns/ares/libresipares.a"
+          g++ -O2 -std=c++17 -o /tmp/smoke_test resipsdk/smoke_test.cxx \
+            $DEFS -I. -I/tmp/resip-host-build -Icontrib/asio -Icontrib/srtp/include \
+            $LIBS -lssl -lcrypto -lpthread -lm 2>&1 | tee "$RUNNER_TEMP/smoke-compile.log"
+          /tmp/smoke_test 2>&1 | tee "$RUNNER_TEMP/smoke-test.log"
+
+      - name: Host Opus voice tests (loopback, FEC vs PLC)
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          # Opus comes from the host deps built above (build_deps.sh HOST=1)
+          # — no separate download.
+          D="$RESIPSIP_DEPS_DIR/host"
+          [ -f "$D/lib/libopus.a" ] || { echo "host libopus.a missing (deps build did not produce it)"; exit 1; }
+          gcc -O2 -o /tmp/voice_test_opus resipsdk/voice_test_opus.c -I"$D/include" -I"$D/include/opus" "$D/lib/libopus.a" -lm
+          /tmp/voice_test_opus 2>&1 | tee "$RUNNER_TEMP/voice-opus-test.log"
+
+      - name: Host additive-voice test (WebRTC AEC + AGC, SpeexDSP NS/VAD, SpanDSP PLC)
+        if: ${{ inputs.additive_voice != 'off' }}
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          D="$RESIPSIP_DEPS_DIR/host"
+          for lib in libwebrtc-audio-processing-1.a libspeexdsp.a libspandsp.a libtiff.a libjpeg.a libz.a; do
+            [ -f "$D/lib/$lib" ] || { echo "host $lib missing (deps build did not produce it)"; exit 1; }
+          done
+          g++ -O2 -std=gnu++17 -o /tmp/additive_voice_test resipsdk/additive_voice_test.c resipsdk/src/main/cpp/resipsip_audio.cpp \
+            -DRESIPSIP_WITH_ADDITIVE_VOICE=1 \
+            -Iresipsdk/src/main/cpp -I"$D/include" -I"$D/include/webrtc-audio-processing-1" \
+            "$D/lib/libwebrtc-audio-processing-1.a" "$D"/lib/libabsl_*.a "$D/lib/libspeexdsp.a" "$D/lib/libspandsp.a" "$D/lib/libtiff.a" "$D/lib/libjpeg.a" "$D/lib/libz.a" \
+            -lm -lpthread 2>&1 | tee "$RUNNER_TEMP/additive-voice-compile.log"
+          /tmp/additive_voice_test 2>&1 | tee "$RUNNER_TEMP/additive-voice-test.log"
+
+      - name: Host RNNoise test
+        if: ${{ inputs.rnnoise != 'off' }}
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          D="$RESIPSIP_DEPS_DIR/host"
+          [ -f "$D/lib/librnnoise.a" ] || { echo "host librnnoise.a missing (deps build did not produce it)"; exit 1; }
+          g++ -O2 -std=gnu++17 -o /tmp/rnnoise_test resipsdk/rnnoise_test.c resipsdk/src/main/cpp/resipsip_audio.cpp \
+            -DRESIPSIP_WITH_RNNOISE=1 \
+            -Iresipsdk/src/main/cpp -I"$D/include" \
+            "$D/lib/librnnoise.a" -lm -lpthread 2>&1 | tee "$RUNNER_TEMP/rnnoise-compile.log"
+          /tmp/rnnoise_test 2>&1 | tee "$RUNNER_TEMP/rnnoise-test.log"
+
+      - name: Host codec test (G.711 / G.722 / AMR-NB / G.729)
+        if: ${{ inputs.g711 != 'off' || inputs.g722 != 'off' || inputs.amr_nb != 'off' || inputs.g729 != 'off' }}
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          D="$RESIPSIP_DEPS_DIR/host"
+          DEFS=""
+          LIBS=""
+          if [ "${{ inputs.g711 || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_G711=1"; fi
+          if [ "${{ inputs.g722 || 'on' }}" = "on" ]; then
+            DEFS="$DEFS -DRESIPSIP_WITH_G722=1"
+            for lib in libspandsp.a libtiff.a libjpeg.a libz.a; do
+              [ -f "$D/lib/$lib" ] || { echo "host $lib missing"; exit 1; }
+            done
+            LIBS="$LIBS $D/lib/libspandsp.a $D/lib/libtiff.a $D/lib/libjpeg.a $D/lib/libz.a"
+          fi
+          if [ "${{ inputs.amr_nb || 'on' }}" = "on" ]; then
+            DEFS="$DEFS -DRESIPSIP_WITH_AMR_NB=1"
+            [ -f "$D/lib/libopencore-amrnb.a" ] || { echo "host libopencore-amrnb.a missing"; exit 1; }
+            LIBS="$LIBS $D/lib/libopencore-amrnb.a"
+          fi
+          if [ "${{ inputs.g729 || 'on' }}" = "on" ]; then
+            DEFS="$DEFS -DRESIPSIP_WITH_G729=1"
+            [ -f "$D/lib/libbcg729.a" ] || { echo "host libbcg729.a missing"; exit 1; }
+            LIBS="$LIBS $D/lib/libbcg729.a"
+          fi
+          g++ -O2 -std=gnu++17 -o /tmp/codec_test resipsdk/codec_test.c resipsdk/src/main/cpp/resipsip_audio.cpp \
+            $DEFS -Iresipsdk/src/main/cpp -I"$D/include" \
+            $LIBS -lm -lpthread 2>&1 | tee "$RUNNER_TEMP/codec-compile.log"
+          /tmp/codec_test 2>&1 | tee "$RUNNER_TEMP/codec-test.log"
+
+      - name: Host jitter-buffer test (jbuf unit test — reorder, duplicate, loss, seq wrap)
+        if: ${{ inputs.rtp_engine != 'off' }}
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          gcc -O2 -Wall -o /tmp/jbuf_test resipsdk/jbuf_test.c resipsdk/src/main/cpp/jbuf.c -Iresipsdk/src/main/cpp -lm 2>&1 | tee "$RUNNER_TEMP/jbuf-compile.log"
+          /tmp/jbuf_test 2>&1 | tee "$RUNNER_TEMP/jbuf-test.log"
+      - name: Host watch test (SIP MESSAGE loopback + hangup-watcher silence probe)
+        if: ${{ inputs.hangup_watcher != 'off' || inputs.chat != 'off' }}
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          D="$RESIPSIP_DEPS_DIR/host"
+          DEFS="-DHAVE_VERSION_H -D_RESIP_MONOTONIC_CLOCK -DUSE_ARES -DUSE_IPV6"
+          if [ "${{ inputs.hangup_watcher || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_HANGUP_WATCH=1"; fi
+          if [ "${{ inputs.chat || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_CHAT=1"; fi
+          if [ "${{ inputs.rtp_timeout || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_RTP_TIMEOUT=1"; fi
+          if [ "${{ inputs.tls || 'on' }}" = "on" ]; then DEFS="$DEFS -DUSE_SSL"; fi
+          if [ "${{ inputs.dtls || 'on' }}" = "on" ] && [ "${{ inputs.tls || 'on' }}" = "on" ]; then DEFS="$DEFS -DUSE_DTLS"; fi
+          LIBS="/tmp/resip-host-build/media/libresipmedia.a /tmp/resip-host-build/resip/dum/libdum.a /tmp/resip-host-build/resip/stack/libresip.a"
+          if [ "$REFLOW" = "ON" ]; then
+            DEFS="$DEFS -DRESIP_WITH_REFLOW=1"
+            LIBS="$LIBS /tmp/resip-host-build/reflow/libreflow.a /tmp/resip-host-build/reTurn/client/libreTurnClient.a /tmp/resip-host-build/reTurn/libreTurnCommon.a /tmp/resip-host-build/contrib/srtp/libsrtp2.a"
+          fi
+          LIBS="$LIBS /tmp/resip-host-build/rutil/librutil.a /tmp/resip-host-build/rutil/dns/ares/libresipares.a"
+          g++ -O2 -std=c++17 -o /tmp/watch_test resipsdk/watch_test.c resipsdk/src/main/cpp/resipsip_watch.cpp resipsdk/src/main/cpp/resipsip_stack.cpp \
+            $DEFS -I. -I/tmp/resip-host-build -Icontrib/asio -Icontrib/srtp/include -Iresipsdk/src/main/cpp \
+            $LIBS -lssl -lcrypto -lpthread -lm 2>&1 | tee "$RUNNER_TEMP/watch-compile.log"
+          /tmp/watch_test 2>&1 | tee "$RUNNER_TEMP/watch-test.log"
+
+      - name: Host RTCP feedback test (NACK build/parse incl. seq wraparound, RR parse, adaptive-Opus ladder, RTX cache)
+        if: ${{ inputs.rtcp_fb != 'off' }}
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          gcc -O2 -Wall -o /tmp/rtcp_test resipsdk/rtcp_test.c resipsdk/src/main/cpp/resipsip_rtcp.c -DRESIPSIP_WITH_RTCP_FB=1 -Iresipsdk/src/main/cpp -lm 2>&1 | tee "$RUNNER_TEMP/rtcp-compile.log"
+          /tmp/rtcp_test 2>&1 | tee "$RUNNER_TEMP/rtcp-test.log"
+
+      - name: Host standalone VAD test (RMS energy gate, any sample rate)
+        if: ${{ inputs.vad != 'off' }}
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          D="$RESIPSIP_DEPS_DIR/host"
+          g++ -O2 -std=gnu++17 -o /tmp/vad_test resipsdk/vad_test.c resipsdk/src/main/cpp/resipsip_audio.cpp \
+            -DRESIPSIP_WITH_VAD=1 \
+            -Iresipsdk/src/main/cpp -I"$D/include" -I"$D/include/webrtc-audio-processing-1" \
+            "$D/lib/libwebrtc-audio-processing-1.a" "$D"/lib/libabsl_*.a "$D/lib/libspeexdsp.a" "$D/lib/libspandsp.a" "$D/lib/libtiff.a" "$D/lib/libjpeg.a" "$D/lib/libz.a" \
+            -lm -lpthread 2>&1 | tee "$RUNNER_TEMP/vad-compile.log"
+          /tmp/vad_test 2>&1 | tee "$RUNNER_TEMP/vad-test.log"
+
+      - name: Host G.711 <-> Opus transcode test (one 20 ms frame, 16 kHz Opus)
+        if: ${{ inputs.transcode != 'off' }}
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          # The transcode requires g711 + audio + additive_voice on (its
+          # CMake fails the AAR build otherwise) — fail fast here.
+          if [ "${{ inputs.g711 || 'on' }}" = "off" ] || [ "${{ inputs.audio || 'on' }}" = "off" ] || [ "${{ inputs.additive_voice || 'on' }}" = "off" ]; then
+            echo "transcode=on requires g711 + audio + additive_voice on — turn them on, or set transcode off"; exit 1
+          fi
+          D="$RESIPSIP_DEPS_DIR/host"
+          for lib in libopus.a libwebrtc-audio-processing-1.a libspeexdsp.a libspandsp.a libtiff.a libjpeg.a libz.a; do
+            [ -f "$D/lib/$lib" ] || { echo "host $lib missing (deps build did not produce it)"; exit 1; }
+          done
+          g++ -O2 -std=gnu++17 -o /tmp/transcode_test resipsdk/transcode_test.c resipsdk/src/main/cpp/resipsip_transcode.cpp resipsdk/src/main/cpp/resipsip_audio.cpp \
+            -DRESIPSIP_WITH_TRANSCODE=1 -DRESIPSIP_WITH_G711=1 -DRESIPSIP_WITH_ADDITIVE_VOICE=1 -DRESIPSIP_WITH_OPUS=1 \
+            -Iresipsdk/src/main/cpp -I"$D/include" -I"$D/include/opus" -I"$D/include/webrtc-audio-processing-1" \
+            "$D/lib/libopus.a" "$D/lib/libwebrtc-audio-processing-1.a" "$D"/lib/libabsl_*.a "$D/lib/libspeexdsp.a" "$D/lib/libspandsp.a" "$D/lib/libtiff.a" "$D/lib/libjpeg.a" "$D/lib/libz.a" \
+            -lm -lpthread 2>&1 | tee "$RUNNER_TEMP/transcode-compile.log"
+          /tmp/transcode_test 2>&1 | tee "$RUNNER_TEMP/transcode-test.log"
+
+      - name: Host presence test (SUBSCRIBE/NOTIFY vs a fake presence server)
+        if: ${{ inputs.presence != 'off' }}
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          D="$RESIPSIP_DEPS_DIR/host"
+          DEFS="-DHAVE_VERSION_H -D_RESIP_MONOTONIC_CLOCK -DUSE_ARES -DUSE_IPV6 -DRESIPSIP_WITH_PRESENCE=1 -DRESIPSIP_WITH_HANGUP_WATCH=1 -DRESIPSIP_WITH_CHAT=1"
+          if [ "${{ inputs.rtp_timeout || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_RTP_TIMEOUT=1"; fi
+          if [ "${{ inputs.tls || 'on' }}" = "on" ]; then DEFS="$DEFS -DUSE_SSL"; fi
+          if [ "${{ inputs.dtls || 'on' }}" = "on" ] && [ "${{ inputs.tls || 'on' }}" = "on" ]; then DEFS="$DEFS -DUSE_DTLS"; fi
+          LIBS="/tmp/resip-host-build/media/libresipmedia.a /tmp/resip-host-build/resip/dum/libdum.a /tmp/resip-host-build/resip/stack/libresip.a"
+          if [ "$REFLOW" = "ON" ]; then
+            DEFS="$DEFS -DRESIP_WITH_REFLOW=1"
+            LIBS="$LIBS /tmp/resip-host-build/reflow/libreflow.a /tmp/resip-host-build/reTurn/client/libreTurnClient.a /tmp/resip-host-build/reTurn/libreTurnCommon.a /tmp/resip-host-build/contrib/srtp/libsrtp2.a"
+          fi
+          LIBS="$LIBS /tmp/resip-host-build/rutil/librutil.a /tmp/resip-host-build/rutil/dns/ares/libresipares.a"
+          g++ -O2 -std=c++17 -o /tmp/presence_test resipsdk/presence_test.c resipsdk/src/main/cpp/resipsip_watch.cpp resipsdk/src/main/cpp/resipsip_stack.cpp \
+            $DEFS -I. -I/tmp/resip-host-build -Icontrib/asio -Icontrib/srtp/include -Iresipsdk/src/main/cpp \
+            $LIBS -lssl -lcrypto -lpthread -lm 2>&1 | tee "$RUNNER_TEMP/presence-compile.log"
+          /tmp/presence_test 2>&1 | tee "$RUNNER_TEMP/presence-test.log"
+
+      - name: Host SIP call test (transport + REGISTER + INVITE/answer + peer BYE/CANCEL + session refresh + TURN)
+        if: ${{ inputs.hangup_watcher != 'off' || inputs.chat != 'off' }}
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          # Fake-hunt Phase 2 (F1/H1/H2/F3): the call layer through the
+          # exact C functions the JNI wraps. Runs ~4 min worst case
+          # (session 90 s, RFC 4028 Min-SE -> refresh at ~45 s; the
+          # no-answer phase waits up to 120 s for the dialog to die).
+          D="$RESIPSIP_DEPS_DIR/host"
+          DEFS="-DHAVE_VERSION_H -D_RESIP_MONOTONIC_CLOCK -DUSE_ARES -DUSE_IPV6 -DRESIPSIP_WITH_OPUS=1 -DRESIPSIP_WITH_REFLOW=1"
+          if [ "${{ inputs.hangup_watcher || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_HANGUP_WATCH=1"; fi
+          if [ "${{ inputs.chat || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_CHAT=1"; fi
+          if [ "${{ inputs.presence || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_PRESENCE=1"; fi
+          if [ "${{ inputs.rtp_timeout || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_RTP_TIMEOUT=1"; fi
+          if [ "${{ inputs.tls || 'on' }}" = "on" ]; then DEFS="$DEFS -DUSE_SSL"; fi
+          if [ "${{ inputs.dtls || 'on' }}" = "on" ] && [ "${{ inputs.tls || 'on' }}" = "on" ]; then DEFS="$DEFS -DUSE_DTLS -DRESIPSIP_WITH_DTLS=1"; fi
+          LIBS="/tmp/resip-host-build/media/libresipmedia.a /tmp/resip-host-build/resip/dum/libdum.a /tmp/resip-host-build/resip/stack/libresip.a"
+          if [ "$REFLOW" = "ON" ]; then
+            DEFS="$DEFS -DRESIP_WITH_REFLOW=1"
+            LIBS="$LIBS /tmp/resip-host-build/reflow/libreflow.a /tmp/resip-host-build/reTurn/client/libreTurnClient.a /tmp/resip-host-build/reTurn/libreTurnCommon.a /tmp/resip-host-build/contrib/srtp/libsrtp2.a"
+          fi
+          LIBS="$LIBS /tmp/resip-host-build/rutil/librutil.a /tmp/resip-host-build/rutil/dns/ares/libresipares.a"
+          SRCS="resipsdk/sip_call_test.c resipsdk/src/main/cpp/resipsip_watch.cpp resipsdk/src/main/cpp/resipsip_stack.cpp"
+          if [ "${{ inputs.rtp_engine || 'on' }}" = "on" ]; then
+            # TURN check needs the RTP engine (its audio libs too).
+            if [ "${{ inputs.audio || 'on' }}" = "off" ] || [ "${{ inputs.ice || 'on' }}" = "off" ] || [ "${{ inputs.additive_voice || 'on' }}" = "off" ]; then
+              echo "sip_call TURN check needs rtp_engine + audio + ice + additive_voice on — skipping TURN half (SIP half still runs)"; DEFS="$DEFS -DRESIPSIP_WITH_RTP_ENGINE=0"
+            else
+              DEFS="$DEFS -DRESIPSIP_WITH_RTP_ENGINE=1 -DRESIPSIP_WITH_ADDITIVE_VOICE=1"
+              if [ "${{ inputs.rnnoise || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_RNNOISE=1"; LIBS="$LIBS $D/lib/librnnoise.a"; fi
+              if [ "${{ inputs.g711 || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_G711=1"; fi
+              if [ "${{ inputs.g722 || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_G722=1"; fi
+              if [ "${{ inputs.amr_nb || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_AMR_NB=1"; LIBS="$LIBS $D/lib/libopencore-amrnb.a"; fi
+              if [ "${{ inputs.g729 || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_G729=1"; LIBS="$LIBS $D/lib/libbcg729.a"; fi
+              if [ "${{ inputs.rtcp_fb || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_RTCP_FB=1"; SRCS="$SRCS resipsdk/src/main/cpp/resipsip_rtcp.c"; fi
+              SRCS="$SRCS resipsdk/src/main/cpp/resipsip_rtp.cpp resipsdk/src/main/cpp/resipsip_audio.cpp resipsdk/src/main/cpp/jbuf.c"
+              LIBS="$LIBS $D/lib/libopus.a $D/lib/libwebrtc-audio-processing-1.a $D/lib/libabsl_*.a $D/lib/libspeexdsp.a $D/lib/libspandsp.a $D/lib/libtiff.a $D/lib/libjpeg.a $D/lib/libz.a"
+            fi
+          fi
+          g++ -O2 -std=c++17 -o /tmp/sip_call_test $SRCS \
+            $DEFS -I. -I/tmp/resip-host-build -Icontrib/asio -Icontrib/srtp/include -Iresipsdk/src/main/cpp -I"$D/include" -I"$D/include/opus" -I"$D/include/webrtc-audio-processing-1" \
+            $LIBS -lssl -lcrypto -lpthread -lm 2>&1 | tee "$RUNNER_TEMP/sip-call-compile.log"
+          /tmp/sip_call_test 2>&1 | tee "$RUNNER_TEMP/sip-call-test.log"
+
+      - name: Host RTP engine test (Opus loopback over localhost UDP — plain, SDES-SRTP, DTLS-SRTP, G.711)
+        if: ${{ inputs.rtp_engine != 'off' }}
+        working-directory: ${{ env.PROJECT }}
+        env:
+          # Loopback has no acoustic echo: the AEC's far-end (render)
+          # reference is the test signal itself, so with AEC ON it
+          # suppresses the signal it is meant to measure (proven:
+          # G.711 0.986/0.995 with AEC OFF vs 0.715/0.592 with AEC ON).
+          # The AAR still ships AEC ON (additive_voice default ON) for
+          # real calls; this only configures the loopback measurement.
+          RESIP_TEST_AEC_OFF: "1"
+        run: |
+          set -euo pipefail
+          # The engine requires audio + ice + additive_voice on (its CMake
+          # fails the AAR build otherwise) — fail fast here with a clear
+          # message instead of a cryptic link error.
+          if [ "${{ inputs.audio || 'on' }}" = "off" ] || [ "${{ inputs.ice || 'on' }}" = "off" ] || [ "${{ inputs.additive_voice || 'on' }}" = "off" ]; then
+            echo "rtp_engine=on requires audio + ice + additive_voice on — turn them on, or set rtp_engine off"; exit 1
+          fi
+          D="$RESIPSIP_DEPS_DIR/host"
+          DEFS="-DHAVE_VERSION_H -D_RESIP_MONOTONIC_CLOCK -DUSE_ARES -DUSE_IPV6 -DRESIPSIP_WITH_OPUS=1 -DRESIPSIP_WITH_REFLOW=1 -DRESIPSIP_WITH_ADDITIVE_VOICE=1 -DRESIPSIP_WITH_RTP_ENGINE=1"
+          if [ "${{ inputs.rnnoise || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_RNNOISE=1"; fi
+          if [ "${{ inputs.hangup_watcher || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_HANGUP_WATCH=1"; fi
+          if [ "${{ inputs.chat || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_CHAT=1"; fi
+          if [ "${{ inputs.g711 || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_G711=1"; fi
+          if [ "${{ inputs.g722 || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_G722=1"; fi
+          if [ "${{ inputs.amr_nb || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_AMR_NB=1"; fi
+          if [ "${{ inputs.g729 || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_G729=1"; fi
+          if [ "${{ inputs.rtcp_fb || 'on' }}" = "on" ]; then DEFS="$DEFS -DRESIPSIP_WITH_RTCP_FB=1"; fi
+          if [ "${{ inputs.tls || 'on' }}" = "on" ]; then DEFS="$DEFS -DUSE_SSL"; fi
+          if [ "${{ inputs.dtls || 'on' }}" = "on" ] && [ "${{ inputs.tls || 'on' }}" = "on" ]; then DEFS="$DEFS -DUSE_DTLS -DRESIPSIP_WITH_DTLS=1"; fi
+          LIBS="/tmp/resip-host-build/media/libresipmedia.a /tmp/resip-host-build/resip/dum/libdum.a /tmp/resip-host-build/resip/stack/libresip.a"
+          if [ "$REFLOW" = "ON" ]; then
+            DEFS="$DEFS -DRESIP_WITH_REFLOW=1"
+            LIBS="$LIBS /tmp/resip-host-build/reflow/libreflow.a /tmp/resip-host-build/reTurn/client/libreTurnClient.a /tmp/resip-host-build/reTurn/libreTurnCommon.a /tmp/resip-host-build/contrib/srtp/libsrtp2.a"
+          fi
+          LIBS="$LIBS /tmp/resip-host-build/rutil/librutil.a /tmp/resip-host-build/rutil/dns/ares/libresipares.a"
+          LIBS="$LIBS $D/lib/libopus.a $D/lib/libwebrtc-audio-processing-1.a $D/lib/libabsl_*.a $D/lib/libspeexdsp.a $D/lib/libspandsp.a $D/lib/libtiff.a $D/lib/libjpeg.a $D/lib/libz.a"
+          if [ "${{ inputs.rnnoise || 'on' }}" = "on" ]; then
+            [ -f "$D/lib/librnnoise.a" ] || { echo "host librnnoise.a missing"; exit 1; }
+            LIBS="$LIBS $D/lib/librnnoise.a"
+          fi
+          if [ "${{ inputs.amr_nb || 'on' }}" = "on" ]; then
+            [ -f "$D/lib/libopencore-amrnb.a" ] || { echo "host libopencore-amrnb.a missing"; exit 1; }
+            LIBS="$LIBS $D/lib/libopencore-amrnb.a"
+          fi
+          if [ "${{ inputs.g729 || 'on' }}" = "on" ]; then
+            [ -f "$D/lib/libbcg729.a" ] || { echo "host libbcg729.a missing"; exit 1; }
+            LIBS="$LIBS $D/lib/libbcg729.a"
+          fi
+          RTCP_SRC=""
+          if [ "${{ inputs.rtcp_fb || 'on' }}" = "on" ]; then RTCP_SRC="resipsdk/src/main/cpp/resipsip_rtcp.c"; fi
+          g++ -O2 -std=c++17 -o /tmp/rtp_engine_test resipsdk/rtp_engine_test.c resipsdk/src/main/cpp/resipsip_rtp.cpp resipsdk/src/main/cpp/resipsip_audio.cpp resipsdk/src/main/cpp/resipsip_watch.cpp resipsdk/src/main/cpp/jbuf.c $RTCP_SRC \
+            $DEFS -I. -I/tmp/resip-host-build -Icontrib/asio -Icontrib/srtp/include -Iresipsdk/src/main/cpp -I"$D/include" -I"$D/include/opus" -I"$D/include/webrtc-audio-processing-1" \
+            $LIBS -lssl -lcrypto -lpthread -lm 2>&1 | tee "$RUNNER_TEMP/rtp-engine-compile.log"
+          /tmp/rtp_engine_test 2>&1 | tee "$RUNNER_TEMP/rtp-engine-test.log"
+      - name: Measured voice numbers
+        run: |
+          echo "--- reSIProcate smoke test (signalling, not voice) ---"
+          grep -E "PASS|FAIL|ALL PASSED" "$RUNNER_TEMP/smoke-test.log" || true
+          echo "--- Opus voice numbers (the codec the AAR ships; MOS is computed live from RTCP during a real call) ---"
+          grep -E "bytes per 20 ms|lost-frame error energy|round-trip|codec delay|ALL PASSED|FAILED" "$RUNNER_TEMP/voice-opus-test.log" || true
+          echo "--- Additive voice ---"
+          grep -E "PASS|FAIL|ALL PASSED|RMS" "$RUNNER_TEMP/additive-voice-test.log" 2>/dev/null || echo "(skipped — additive_voice off)"
+          echo "--- RNNoise ---"
+          grep -E "PASS|FAIL|ALL PASSED|reduction" "$RUNNER_TEMP/rnnoise-test.log" 2>/dev/null || echo "(skipped — rnnoise off)"
+          echo "--- Extra codecs ---"
+          grep -E "PASS|FAIL|ALL PASSED|MSE" "$RUNNER_TEMP/codec-test.log" 2>/dev/null || echo "(skipped — all codecs off)"
+          echo "--- Jitter buffer ---"
+          grep -E "PASS|FAIL|ALL PASSED" "$RUNNER_TEMP/jbuf-test.log" 2>/dev/null || echo "(skipped — rtp_engine off)"
+          echo "--- RTP engine (Opus loopback: plain / SDES-SRTP / DTLS-SRTP / G.711) ---"
+          grep -E "PASS|FAIL|ALL PASSED|correlation" "$RUNNER_TEMP/rtp-engine-test.log" 2>/dev/null || echo "(skipped — rtp_engine off)"
+          echo "--- Watch test (chat + silence probe) ---"
+          grep -E "PASS|FAIL|ALL PASSED" "$RUNNER_TEMP/watch-test.log" 2>/dev/null || echo "(skipped — watcher and chat off)"
+          echo "--- RTCP feedback (NACK/RR/adaptive-Opus/RTX) ---"
+          grep -E "PASS|FAIL|ALL PASSED" "$RUNNER_TEMP/rtcp-test.log" 2>/dev/null || echo "(skipped — rtcp_fb off)"
+          echo "--- Standalone VAD ---"
+          grep -E "PASS|FAIL|ALL PASSED" "$RUNNER_TEMP/vad-test.log" 2>/dev/null || echo "(skipped — vad off)"
+          echo "--- G.711 <-> Opus transcode ---"
+          grep -E "PASS|FAIL|ALL PASSED|corr" "$RUNNER_TEMP/transcode-test.log" 2>/dev/null || echo "(skipped — transcode off)"
+          echo "--- Presence (SUBSCRIBE/NOTIFY) ---"
+          grep -E "PASS|FAIL|ALL PASSED" "$RUNNER_TEMP/presence-test.log" 2>/dev/null || echo "(skipped — presence off)"
+          echo "--- SIP call test (transport + REGISTER + MESSAGE + INVITE/BYE/CANCEL + session refresh + TURN-negative) ---"
+          grep -E "PASS|FAIL|ALL PASSED" "$RUNNER_TEMP/sip-call-test.log" 2>/dev/null || echo "(skipped — watcher and chat off)"
+
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true  # artifact storage meter lags after the 2026-11-20 cleanup (1,060 MB deleted); a failed upload must not fail the job
+        if: always()
+        with:
+          name: voice-test-logs
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/smoke-test.log
+            ${{ runner.temp }}/voice-opus-test.log
+            ${{ runner.temp }}/additive-voice-test.log
+            ${{ runner.temp }}/rnnoise-test.log
+            ${{ runner.temp }}/codec-test.log
+            ${{ runner.temp }}/watch-test.log
+            ${{ runner.temp }}/jbuf-test.log
+            ${{ runner.temp }}/rtp-engine-test.log
+            ${{ runner.temp }}/rtcp-test.log
+            ${{ runner.temp }}/vad-test.log
+            ${{ runner.temp }}/transcode-test.log
+            ${{ runner.temp }}/presence-test.log
+            ${{ runner.temp }}/sip-call-test.log
+            ${{ runner.temp }}/sip-call-compile.log
+            ${{ runner.temp }}/deps-host.log
+            ${{ runner.temp }}/resip-host-build.log
+            ${{ runner.temp }}/resipdeps/*.log
+
+  # ---------- 1) AAR only (no APK — user instruction 2026-11-21) ----------
+  build:
+    needs: [voice-test]
+    if: always() && (needs.voice-test.result == 'success' || needs.voice-test.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the project folder
+        run: |
+          set -euo pipefail
+          [ -f "$PROJECT/settings.gradle" ] || { echo "settings.gradle missing in $PROJECT"; exit 1; }
+          [ -f "$PROJECT/settings-sdk.gradle" ] || { echo "settings-sdk.gradle missing in $PROJECT"; exit 1; }
+          [ -f "$PROJECT/resipsdk/build.gradle" ] || { echo "resipsdk/build.gradle missing"; exit 1; }
+          [ -f "$PROJECT/resipsdk/src/main/cpp/CMakeLists.txt" ] || { echo "resipsdk JNI CMakeLists missing"; exit 1; }
+          [ -f "$PROJECT/resipsdk/build_deps.sh" ] || { echo "resipsdk/build_deps.sh missing"; exit 1; }
+          [ -f "$PROJECT/resipsdk/verify_resiprocate_aar.sh" ] || { echo "verify_resiprocate_aar.sh missing"; exit 1; }
+          echo "Project folder: $PROJECT"
+
+      - name: Feature selection
+        run: |
+          ABI="${{ inputs.abi }}"; ABI="${ABI:-both}"
+          AUDIO="${{ inputs.audio }}"; AUDIO="${AUDIO:-on}"
+          ICE="${{ inputs.ice }}"; ICE="${ICE:-on}"
+          DTLS="${{ inputs.dtls }}"; DTLS="${DTLS:-on}"
+          TLS="${{ inputs.tls }}"; TLS="${TLS:-on}"
+          ADDITIVE_VOICE="${{ inputs.additive_voice }}"; ADDITIVE_VOICE="${ADDITIVE_VOICE:-on}"
+          RNNOISE="${{ inputs.rnnoise }}"; RNNOISE="${RNNOISE:-on}"
+          HANGUP_WATCH="${{ inputs.hangup_watcher }}"; HANGUP_WATCH="${HANGUP_WATCH:-on}"
+          CHAT="${{ inputs.chat }}"; CHAT="${CHAT:-on}"
+          G711="${{ inputs.g711 }}"; G711="${G711:-on}"
+          G722="${{ inputs.g722 }}"; G722="${G722:-on}"
+          AMR_NB="${{ inputs.amr_nb }}"; AMR_NB="${AMR_NB:-on}"
+          G729="${{ inputs.g729 }}"; G729="${G729:-on}"
+          RTP_ENGINE="${{ inputs.rtp_engine }}"; RTP_ENGINE="${RTP_ENGINE:-on}"
+          VAD="${{ inputs.vad }}"; VAD="${VAD:-on}"
+          RTCP_FB="${{ inputs.rtcp_fb }}"; RTCP_FB="${RTCP_FB:-on}"
+          PRESENCE="${{ inputs.presence }}"; PRESENCE="${PRESENCE:-on}"
+          TRANSCODE="${{ inputs.transcode }}"; TRANSCODE="${TRANSCODE:-on}"
+          RTP_TIMEOUT="${{ inputs.rtp_timeout }}"; RTP_TIMEOUT="${RTP_TIMEOUT:-on}"
+          echo "Selected: ABI=$ABI, audio=$AUDIO, ice=$ICE, dtls=$DTLS, tls=$TLS, additive_voice=$ADDITIVE_VOICE, rnnoise=$RNNOISE, hangup_watch=$HANGUP_WATCH, chat=$CHAT, g711=$G711, g722=$G722, amr_nb=$AMR_NB, g729=$G729, rtp_engine=$RTP_ENGINE, vad=$VAD, rtcp_fb=$RTCP_FB, presence=$PRESENCE, transcode=$TRANSCODE, rtp_timeout=$RTP_TIMEOUT, voice tests=${{ inputs.voice_test != false }}"
+          echo "Opus 1.5.2 (external codec dependency): $AUDIO. Signalling (SIP/DUM/SDP): always on. ICE/STUN/TURN (reflow): $ICE. DTLS-SRTP: $DTLS. SIP/TLS: $TLS."
+          echo "Additive voice (WebRTC AEC + AGC, SpeexDSP NS/VAD, SpanDSP PLC): $ADDITIVE_VOICE. RNNoise: $RNNOISE. Hangup watcher: $HANGUP_WATCH. SIP MESSAGE chat: $CHAT. G.711: $G711. G.722: $G722. AMR-NB: $AMR_NB. G.729: $G729. RTP media engine: $RTP_ENGINE."
+          echo "Standalone VAD: $VAD. RTCP feedback (NACK + RTX + adaptive Opus): $RTCP_FB. Presence/BLF/MWI: $PRESENCE. G.711<->Opus transcode: $TRANSCODE. RTP-timeout gating: $RTP_TIMEOUT."
+          if [ "${{ inputs.video }}" = "on" ]; then echo "NOTE: video calling is NOT available in this AAR (no video engine — reSIProcate's media path is GStreamer, not built here) — 'video: on' has no effect here."; fi
+          echo "AUDIO=$AUDIO" >> "$GITHUB_ENV"
+          echo "ICE=$ICE" >> "$GITHUB_ENV"
+          echo "DTLS=$DTLS" >> "$GITHUB_ENV"
+          echo "TLS=$TLS" >> "$GITHUB_ENV"
+          echo "ADDITIVE_VOICE=$ADDITIVE_VOICE" >> "$GITHUB_ENV"
+          echo "RNNOISE=$RNNOISE" >> "$GITHUB_ENV"
+          echo "HANGUP_WATCH=$HANGUP_WATCH" >> "$GITHUB_ENV"
+          echo "CHAT=$CHAT" >> "$GITHUB_ENV"
+          echo "G711=$G711" >> "$GITHUB_ENV"
+          echo "G722=$G722" >> "$GITHUB_ENV"
+          echo "AMR_NB=$AMR_NB" >> "$GITHUB_ENV"
+          echo "G729=$G729" >> "$GITHUB_ENV"
+          echo "RTP_ENGINE=$RTP_ENGINE" >> "$GITHUB_ENV"
+          echo "VAD=$VAD" >> "$GITHUB_ENV"
+          echo "RTCP_FB=$RTCP_FB" >> "$GITHUB_ENV"
+          echo "PRESENCE=$PRESENCE" >> "$GITHUB_ENV"
+          echo "TRANSCODE=$TRANSCODE" >> "$GITHUB_ENV"
+          echo "RTP_TIMEOUT=$RTP_TIMEOUT" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: ""
+
+      - name: Install Android SDK, NDK, CMake
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platform-tools" "platforms;android-${ANDROID_API}" "build-tools;${BUILD_TOOLS}" "ndk;${NDK_VERSION}" "cmake;${CMAKE_VERSION}"
+          echo "sdk.dir=$ANDROID_HOME" > "$PROJECT/local.properties"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install host build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config zlib1g-dev autoconf automake libtool m4 binutils unzip python3-venv ca-certificates
+
+      - name: Cache reSIProcate dependencies
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/resipdeps
+          key: resipdeps-v2-${{ inputs.abi || 'both' }}-${{ hashFiles('resipsdk/build_deps.sh') }}
+
+      - name: Build dependencies for Android (OpenSSL + Opus + additive voice + codecs)
+        working-directory: ${{ env.PROJECT }}
+        env:
+          RESIPSIP_DEPS_DIR: ${{ runner.temp }}/resipdeps
+          RESIPSIP_ADDITIVE_VOICE: ${{ env.ADDITIVE_VOICE }}
+          RESIPSIP_RNNOISE: ${{ env.RNNOISE }}
+          RESIPSIP_G722: ${{ env.G722 }}
+          RESIPSIP_AMR_NB: ${{ env.AMR_NB }}
+          RESIPSIP_G729: ${{ env.G729 }}
+          RESIPSIP_TLS: ${{ env.TLS }}
+        run: |
+          set -euo pipefail
+          ABI="${{ inputs.abi }}"; ABI="${ABI:-both}"
+          case "$ABI" in
+            both) RESIPSIP_ABIS="armeabi-v7a arm64-v8a" ;;
+            arm64-v8a) RESIPSIP_ABIS="arm64-v8a" ;;
+            armeabi-v7a) RESIPSIP_ABIS="armeabi-v7a" ;;
+          esac
+          echo "Building dependencies for: $RESIPSIP_ABIS"
+          chmod +x resipsdk/build_deps.sh
+          RESIPSIP_ABIS="$RESIPSIP_ABIS" ./resipsdk/build_deps.sh 2>&1 | tee "$RUNNER_TEMP/deps-android.log"
+          echo "RESIPSIP_DEPS_DIR=${{ runner.temp }}/resipdeps" >> "$GITHUB_ENV"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # ---------- AAR ----------
+      - name: Build the AAR (:resipsdk)
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          ABI="${{ inputs.abi }}"; ABI="${ABI:-both}"
+          case "$ABI" in
+            both) ABIS="arm64-v8a,armeabi-v7a" ;;
+            arm64-v8a) ABIS="arm64-v8a" ;;
+            armeabi-v7a) ABIS="armeabi-v7a" ;;
+          esac
+          echo "Building AAR for ABIs: $ABIS"
+          echo "ABIS=$ABIS" >> "$GITHUB_ENV"
+          chmod +x ./gradlew
+          ./gradlew -c settings-sdk.gradle --no-daemon --stacktrace :resipsdk:assembleRelease \
+            -PresipsipAbis="$ABIS" \
+            -PresipsipAudio="$AUDIO" -PresipsipIce="$ICE" -PresipsipDtls="$DTLS" -PresipsipTls="$TLS" \
+            -PresipsipAdditiveVoice="$ADDITIVE_VOICE" -PresipsipRnnoise="$RNNOISE" \
+            -PresipsipHangupWatcher="$HANGUP_WATCH" -PresipsipChat="$CHAT" \
+            -PresipsipG711="$G711" -PresipsipG722="$G722" -PresipsipAmrNb="$AMR_NB" -PresipsipG729="$G729" \
+            -PresipsipRtpEngine="$RTP_ENGINE" \
+            -PresipsipVad="$VAD" -PresipsipRtcpFb="$RTCP_FB" -PresipsipPresence="$PRESENCE" \
+            -PresipsipTranscode="$TRANSCODE" -PresipsipRtpTimeout="$RTP_TIMEOUT" \
+            2>&1 | tee "$RUNNER_TEMP/aar-build.log"
+
+      - name: Check what is inside the AAR
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          set -euo pipefail
+          AAR=resipsdk/build/outputs/aar/resipsdk-release.aar
+          ls -l "$AAR"
+          unzip -l "$AAR"
+          for ABI in $(echo "$ABIS" | tr ',' ' '); do
+            unzip -l "$AAR" | grep -q "jni/$ABI/libresipsip_jni.so" || { echo "native library missing in the AAR for $ABI"; exit 1; }
+          done
+          rm -rf /tmp/aarx && mkdir /tmp/aarx && unzip -q "$AAR" classes.jar -d /tmp/aarx
+          unzip -l /tmp/aarx/classes.jar | grep -q "com/softstudio/resipsip/ResipSip.class" || { echo "ResipSip class missing"; exit 1; }
+          cp "$AAR" ResipSip-SDK.aar
+
+      - name: Verify the AAR (per-feature markers, both ABIs)
+        working-directory: ${{ env.PROJECT }}
+        env:
+          RESIP_AAR: ResipSip-SDK.aar
+          RESIP_ABIS: ${{ env.ABIS }}
+          RESIP_AUDIO: ${{ env.AUDIO }}
+          RESIP_ICE: ${{ env.ICE }}
+          RESIP_DTLS: ${{ env.DTLS }}
+          RESIP_TLS: ${{ env.TLS }}
+          RESIP_ADDITIVE_VOICE: ${{ env.ADDITIVE_VOICE }}
+          RESIP_RNNOISE: ${{ env.RNNOISE }}
+          RESIP_HANGUP_WATCH: ${{ env.HANGUP_WATCH }}
+          RESIP_CHAT: ${{ env.CHAT }}
+          RESIP_G711: ${{ env.G711 }}
+          RESIP_G722: ${{ env.G722 }}
+          RESIP_AMR_NB: ${{ env.AMR_NB }}
+          RESIP_G729: ${{ env.G729 }}
+          RESIP_RTP_ENGINE: ${{ env.RTP_ENGINE }}
+          RESIP_VAD: ${{ env.VAD }}
+          RESIP_RTCP_FB: ${{ env.RTCP_FB }}
+          RESIP_PRESENCE: ${{ env.PRESENCE }}
+          RESIP_TRANSCODE: ${{ env.TRANSCODE }}
+          RESIP_RTP_TIMEOUT: ${{ env.RTP_TIMEOUT }}
+        run: |
+          set -euo pipefail
+          chmod +x resipsdk/verify_resiprocate_aar.sh
+          ./resipsdk/verify_resiprocate_aar.sh 2>&1 | tee "$RUNNER_TEMP/verify-aar.log"
+
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true  # artifact storage meter lags after the 2026-11-20 cleanup (1,060 MB deleted); a failed upload must not fail the job — the build checks above already verify the AAR
+        with:
+          name: ResipSip-build
+          retention-days: 7
+          path: |
+            ${{ env.PROJECT }}/ResipSip-SDK.aar
+
+      - name: REAL ERRORS (copy this part when a build fails)
+        if: failure()
+        run: |
+          for f in "$RUNNER_TEMP/aar-build.log" "$RUNNER_TEMP/deps-android.log" "$RUNNER_TEMP/verify-aar.log"; do
+            [ -f "$f" ] || continue
+            echo "===== $f ====="
+            grep -nE "error:|undefined symbol|referenced by|FAILED:|What went wrong|Execution failed|not found|cannot find symbol|Could not find method" "$f" | sort -u -t: -k2 | head -60 || true
+          done
+
+      # ---------- if anything failed: reports + logs ----------
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true  # artifact storage meter lags after the 2026-11-20 cleanup (1,060 MB deleted); a failed upload must not fail the job — the build checks above already verify the AAR
+        if: failure()
+        with:
+          name: build-reports
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/aar-build.log
+            ${{ runner.temp }}/deps-android.log
+            ${{ runner.temp }}/verify-aar.log
+            ${{ runner.temp }}/resipdeps/*.log
+            ${{ env.PROJECT }}/resipsdk/build/reports
+            ${{ env.PROJECT }}/resipsdk/.cxx/**/*.log
+
+      # ---------- GitHub Release: the AAR as a downloadable file ----------
+      # Release assets do NOT count against the 500 MB Actions artifact quota,
+      # so this is the reliable download route (the artifact upload above is
+      # kept as a second copy: retention-days 7, continue-on-error). Runs on
+      # every successful build (dispatch or push) and updates the floating
+      # release tag `resiprocate-aar-latest` (assets replaced with --clobber).
+      - name: Publish AAR to GitHub Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view resiprocate-aar-latest >/dev/null 2>&1 || gh release create resiprocate-aar-latest --title "reSIProcate AAR (latest build)" --notes "Latest successful build of the ResipSip SDK AAR (reSIProcate 1.15.0 signalling + resipmedia RTP/SDP + reflow ICE/STUN/TURN + Opus 1.5.2 codec), from the 'Build reSIProcate (AAR)' workflow. Signalling + SDP + ICE + Opus + live RTP media engine (RTP/RTCP + jitter buffer, plain / SDES-SRTP / DTLS-SRTP); no video — a real voice call still needs the app to drive signalling (DUM) + audio I/O. AAR only, no APK (user instruction 2026-11-21)."
+          gh release upload resiprocate-aar-latest "${{ env.PROJECT }}/ResipSip-SDK.aar" --clobber
+          echo "--- release assets ---"
+          gh release view resiprocate-aar-latest --json assets --jq '.assets[] | "\(.name) \(.size) bytes"'

@@ -1,0 +1,17 @@
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = 'ResipSip'
+// Used ONLY by .github/workflows/resiprocate-build-aar.yml:  ./gradlew -c settings-sdk.gradle :resipsdk:assembleRelease
+// AndroidIDE / app build uses settings.gradle (app only, no NDK needed).
+include ':resipsdk'
